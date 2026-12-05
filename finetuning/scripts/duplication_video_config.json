@@ -1,0 +1,41 @@
+{
+  "videos": ["../../video/hanamitsuki2.mp4", "../../video/hanamitsuki3-1.mp4", "../../video/hanamitsuki4-1.mp4", "../../video/hanamitsuki5-1.mp4", "../../video/hanamitsuki5-2.mp4", "../../video/PV1.mp4", "../../video/PV2.mp4", "../../video/PV3.mp4"],
+  "det_model": "../models/horizontal/detect/v4_300epoch.pt",
+  "similarity_model": "../models/horizontal/classify/v3_300epoch.pt",
+  "similarity_image_size": 224,
+  "output_dir": "../saved_video/duplication_comparison",
+  "device": "0",
+  "runtime": {
+    "det_conf": 0.25,
+    "det_iou": 0.45,
+    "infer_every": 3,
+    "batch": 64,
+    "row_tolerance": 0.3,
+    "neighbor_mode": "row",
+    "no_neighbor_value": 0.0,
+    "show_label": true,
+    "show_confidence": true,
+    "show_det_confidence": false,
+    "line_width": 2,
+    "codec": "mp4v",
+    "comparison_codec": "mp4v",
+    "comparison_columns": 3,
+    "comparison_cell_width": 640,
+    "comparison_cell_height": 360,
+    "title_height": 44,
+    "max_frames": 0,
+    "save_individual": true,
+    "save_comparison": true,
+    "save_csv": true,
+    "draw_neighbor_links": false
+  },
+  "experiments": [
+    {
+      "name": "x8",
+      "display_name": "Duplication x8",
+      "fusion_model": "../models/horizontal/classify/v5_dataset_comparison_bs64_1to4/x8/x8_last3_maxepochs300_ratio1to4/epochs300/best.pt",
+      "last_n": 3,
+      "tags": {"duplication": 8}
+    }
+  ]
+}

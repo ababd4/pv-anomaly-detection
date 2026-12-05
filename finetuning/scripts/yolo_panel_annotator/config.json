@@ -1,0 +1,112 @@
+{
+  "classes": [
+    "panel",
+    "cluster",
+    "crack",
+    "hot",
+    "normal"
+  ],
+  "annotation_dir": ".annotations",
+  "auto_save": true,
+  "last_image_dir": "C:\\Lab\\pv-anomaly-detection\\finetuning\\datasets\\vertical\\classify\\v6\\val\\resource_images",
+  "model": {
+    "path": "C:/Lab/pv-anomaly-detection/finetuning/models/vertical/detect/v2_242526_e300.pt",
+    "confidence": 0.25,
+    "iou": 0.7,
+    "remove_duplicates": true,
+    "duplicate_iou": 0.7,
+    "duplicate_containment": 0.9,
+    "imgsz": 640,
+    "device": null,
+    "merge_mode": "replace",
+    "class_mapping": {
+      "normal": "panel",
+      "cluster": "panel",
+      "hotspot": "panel",
+      "panel": "panel"
+    }
+  },
+  "export": {
+    "output_dir": "yolo_dataset_test",
+    "split": {
+      "train": 0.0,
+      "val": 1.0,
+      "test": 0.0
+    },
+    "seed": 42
+  },
+  "crop_export": {
+    "output_dir": "panel_crops",
+    "csv_name": "panels.csv",
+    "dataset_origin": "vertical_detect",
+    "source_mode": "auto",
+    "image_format": "jpg",
+    "jpeg_quality": 95,
+    "min_panel_width": 0.0,
+    "min_panel_height": 0.0,
+    "min_aspect_ratio": 1.25,
+    "max_aspect_ratio": 2.2
+  },
+  "similarity_export": {
+    "input_csv": "C:\\Lab\\pv-anomaly-detection\\finetuning\\datasets\\vertical\\classify\\v6\\val\\metadata\\panel_similarity\\yolo__v5_300epoch__sz224__tol0.3\\v6.csv",
+    "dataset_root": "C:\\Lab\\pv-anomaly-detection\\finetuning",
+    "overwrite_input_csv": false,
+    "backup_input_csv": true,
+    "also_save_to_condition_dir": true,
+    "output_dir": "panel_similarity",
+    "condition_name": "",
+    "csv_name": "v6.csv",
+    "method": "yolo",
+    "image_size": 224,
+    "row_y_tolerance_ratio": 0.3,
+    "batch_size": 128,
+    "workers": 0,
+    "device": "cuda",
+    "yolo": {
+      "model_path": "C:/Lab/pv-anomaly-detection/finetuning/models/vertical/classify/v5_300epoch.pt"
+    },
+    "pixel": {
+      "color_space": "bgr"
+    },
+    "resnet18": {
+      "pretrained": true
+    },
+    "visualize": {
+      "rows": true,
+      "neighbors": true,
+      "only": false,
+      "jpeg_quality": 95
+    }
+  },
+  "classify_model": {
+    "path": "C:/Lab/pv-anomaly-detection/finetuning/models/vertical/classify/v5_300epoch.pt",
+    "imgsz": 224,
+    "min_confidence": 0.0,
+    "batch_size": 64,
+    "device": null,
+    "auto_add_classes": true,
+    "class_mapping": {}
+  },
+  "classify_labeling": {
+    "model_path": "C:/Lab/pv-anomaly-detection/finetuning/models/vertical/classify/v5_300epoch.pt",
+    "image_size": 224,
+    "min_confidence": 0.5,
+    "batch_size": 64,
+    "preserve_manual": true,
+    "classes": [
+      "normal",
+      "cluster_disconnection",
+      "hotspot",
+      "crack"
+    ],
+    "class_mapping": {},
+    "device": "cuda",
+    "review_classes": [],
+    "show_panel_boxes": true,
+    "keep_selected_box_when_hidden": true,
+    "show_label_text": false,
+    "show_confidence": false,
+    "review_all": true,
+    "autosave_every": 20
+  }
+}

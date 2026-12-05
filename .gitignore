@@ -1,0 +1,31 @@
+# 1. 原則としてすべてのファイル・フォルダを無視する
+*
+
+# 2. フォルダ自体は中身を探索できるように許可する（必須の記述）
+!*/
+
+# 3. Gitで管理したいファイル（ホワイトリスト）だけを許可する
+!.gitignore
+!README.md
+!requirements.txt
+!pyproject.toml
+
+# ソースコード・設定ファイル
+!*.py
+!*.ipynb
+!*.yaml
+!*.yml
+!*.json
+!*.sh
+
+# 4. 例外：許可した拡張子の中でも、絶対に無視したいもの
+__pycache__/
+.ipynb_checkpoints/
+venv/
+.venv/
+env/
+lab/
+pv-anomaly-detection/
+finetuning/datasets/
+/test.py
+finetuning/outputs/**/*.json

@@ -1,0 +1,105 @@
+{
+  "videos": [
+    "../../video/PV3.mp4"
+  ],
+  "det_model": "../models/horizontal/detect/v4_300epoch.engine",
+  "tracker": "bytetrack.yaml",
+  "similarity": {
+    "model": "../models/horizontal/classify/v3_300epoch.pt",
+    "image_size": 224
+  },
+  "output_dir": "../saved_video/tracker_majority",
+  "device": "0",
+  "classification_models": [
+    {
+      "name": "two_stage_cosine",
+      "display_name": "2段階学習モデル",
+      "checkpoint": "../models/horizontal/classify/v5_x8_1to8_300_100_sim/stage2_fusion_head_only_ratio_1to4.pt",
+      "checkpoint_format": "two_stage",
+      "scaler": "../models/horizontal/classify/v5_x8_1to8_300_100_sim/two_stage/feature_scaler.json",
+      "pretrained_yolo": "yolo11n-cls.pt",
+      "image_size": 224,
+      "feature_columns": [
+        "max_neighbor_similarity"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "two_stage_xy",
+      "display_name": "2段階学習モデル",
+      "checkpoint": "../models/horizontal/classify/v5_x8_1to8_300_100_xy/stage2_fusion_head_only_ratio_1to4.pt",
+      "checkpoint_format": "two_stage",
+      "scaler": "../models/horizontal/classify/v5_x8_1to8_300_100_xy/feature_scaler.json",
+      "pretrained_yolo": "yolo11n-cls.pt",
+      "image_size": 224,
+      "feature_columns": [
+        "center_x",
+        "center_y"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "partial_euclidean",
+      "display_name": "Partial last3 Euclidean",
+      "checkpoint": "models/partial/euc/epochs300/best.pt",
+      "checkpoint_format": "partial",
+      "pretrained_yolo": "yolo11n-cls.pt",
+      "image_size": 224,
+      "feature_columns": [
+        "max_neighbor_euclidean_similarity"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "partial_manhattan",
+      "display_name": "Partial last3 Manhattan",
+      "checkpoint": "models/partial/man/epochs300/best.pt",
+      "checkpoint_format": "partial",
+      "pretrained_yolo": "yolo11n-cls.pt",
+      "image_size": 224,
+      "feature_columns": [
+        "max_neighbor_manhattan_distance"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "partial_pearson",
+      "display_name": "Partial last3 Pearson",
+      "checkpoint": "models/partial/pea/epochs300/best.pt",
+      "checkpoint_format": "partial",
+      "pretrained_yolo": "yolo11n-cls.pt",
+      "image_size": 224,
+      "feature_columns": [
+        "max_neighbor_pearson_distance"
+      ],
+      "enabled": false
+    }
+  ],
+  "runtime": {
+    "det_conf": 0.25,
+    "det_iou": 0.45,
+    "classify_every": 3,
+    "batch": 64,
+    "neighbor_mode": "row",
+    "row_tolerance": 0.3,
+    "no_neighbor_value": 0.0,
+    "min_crop_size": 10,
+    "codec": "mp4v",
+    "max_frames": 5400
+  },
+  "voting": {
+    "method": "count",
+    "window": 20,
+    "min_votes": 3,
+    "stale_after_frames": 300
+  },
+  "drawing": {
+    "show_id": false,
+    "show_majority_label": false,
+    "show_vote_ratio": false,
+    "show_current_prediction": false,
+    "line_width": 2,
+    "font_scale": 0.3,
+    "collecting_color": [0, 255, 255]
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "videos": [
+    "../../video/hanamitsuki1_forTest.mp4"
+  ],
+  "det_model": "../models/horizontal/detect/v4_300epoch.pt",
+  "similarity_model": "../models/horizontal/classify/v3_300epoch.pt",
+  "similarity_image_size": 224,
+  "output_dir": "../saved_video/feature_comparison",
+  "device": "0",
+  "runtime": {
+    "det_conf": 0.25,
+    "det_iou": 0.45,
+    "infer_every": 3,
+    "batch": 64,
+    "row_tolerance": 0.3,
+    "neighbors_each_side": 2,
+    "no_neighbor_value": 0.0,
+    "show_label": false,
+    "show_confidence": false,
+    "show_det_confidence": false,
+    "line_width": 2,
+    "codec": "mp4v",
+    "comparison_codec": "mp4v",
+    "comparison_columns": 3,
+    "comparison_cell_width": 640,
+    "comparison_cell_height": 360,
+    "title_height": 44,
+    "max_frames": 0,
+    "save_individual": true,
+    "save_group_comparison": true,
+    "save_all_comparison": true,
+    "save_csv": true,
+    "draw_neighbor_links": false
+  },
+  "experiments": [
+    {
+      
+      "name": "euc",
+      "feature_group": "euclidean",
+      "display_name": "euclidean distance",
+      "fusion_model": "../models/horizontal/classify/v5_dataset_feature_conditions/x1/euc/x1_features-euc_last3_maxepochs300_ratio1to4/epochs300/best.pt",
+      "last_n": 3,
+        "features": [
+          "max_neighbor_euclidean_similarity"
+        ],
+        "duplication": 1
+    },
+    {
+      "name": "man",
+      "feature_group": "manhattan",
+      "display_name": "manhattan disntance",
+      "fusion_model": "../models/horizontal/classify/v5_dataset_feature_conditions/x1/man/x1_features-man_last3_maxepochs300_ratio1to4/epochs300/best.pt",
+      "last_n": 3,
+      "tags": {
+        "features": [
+          "max_neighbor_manhattan_disntance"
+        ],
+        "duplication": 1
+      }
+    },
+    {
+      "name": "pae",
+      "feature_group": "pearson",
+      "display_name": "pearson distance",
+      "fusion_model": "../models/horizontal/classify/v5_dataset_feature_conditions/x1/pea/x1_features-pea_last3_maxepochs300_ratio1to4/epochs300/best.pt",
+      "last_n": 3,
+      "tags": {
+        "features": [
+          "max_neighbor_pearson_disntance"
+        ],
+        "duplication": 1
+      }
+    }
+  ]
+}

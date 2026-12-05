@@ -1,0 +1,117 @@
+{
+  "videos": [
+    "../../video/PV3.mp4"
+  ],
+  "det_model": "../models/horizontal/detect/v4_300epoch.engine",
+  "tracker": "bytetrack.yaml",
+  "similarity": {
+    "model": "../models/horizontal/classify/v3_300epoch.pt",
+    "image_size": 224
+  },
+  "output_dir": "../saved_video/tracker_majority",
+  "device": "0",
+  "classification_models": [
+    {
+      "name": "cosine_xyz",
+      "display_name": "座標+コサイン類似度",
+      "checkpoint": "models/two_stage/stage2_fusion_head_only.pt",
+      "checkpoint_format": "two_stage",
+      "scaler": "models/two_stage/feature_scaler.json",
+      "pretrained_yolo": "yolo11n-cls.pt",
+      "image_size": 224,
+      "feature_columns": [
+        "center_x",
+        "center_y",
+        "max_similarity"
+      ],
+      "enabled": true,
+      "colors": {
+        "normal": [
+          0,
+          255,
+          0
+        ],
+        "cluster_disconnection": [
+          255,
+          0,
+          0
+        ],
+        "hotspot": [
+          0,
+          0,
+          255
+        ]
+      }
+    },
+    {
+      "name": "two_stage_xy",
+      "display_name": "two_stage_xy",
+      "checkpoint": "../models/horizontal/classify/v6_x8_1to8_300_100_xy/stage2_fusion_head_only_ratio_1to4.pt",
+      "checkpoint_format": "two_stage",
+      "scaler": "../models/horizontal/classify/v6_x8_1to8_300_100_xy/feature_scaler.json",
+      "pretrained_yolo": "yolo11n-cls.pt",
+      "image_size": 224,
+      "feature_columns": [
+        "center_x",
+        "center_y"
+      ],
+      "enabled": true,
+      "colors": {
+        "normal": [
+          0,
+          255,
+          0
+        ],
+        "cluster_disconnection": [
+          255,
+          0,
+          0
+        ],
+        "hotspot": [
+          0,
+          0,
+          255
+        ]
+      }
+    }
+  ],
+  "runtime": {
+    "det_conf": 0.25,
+    "det_iou": 0.45,
+    "classify_every": 1,
+    "batch": 64,
+    "neighbor_mode": "row",
+    "row_tolerance": 0.3,
+    "no_neighbor_value": 0.0,
+    "min_crop_size": 10,
+    "codec": "mp4v",
+    "max_frames": 5400
+  },
+  "drawing": {
+    "min_class_confidence": 0.0,
+    "show_low_confidence_panel": false,
+    "low_confidence_label": "uncertain",
+    "low_confidence_color": [
+      0,
+      255,
+      255
+    ],
+    "show_detection_index": false,
+    "show_label": false,
+    "show_confidence": false,
+    "display_labels": {
+      "normal": "normal",
+      "cluster_disconnection": "cluster_disconnection",
+      "hotspot": "hotspot"
+    },
+    "line_width": 2,
+    "font_scale": 0.45,
+    "font_thickness": 1,
+    "show_text_background": false,
+    "text_background_color": [
+      0,
+      0,
+      0
+    ]
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "model_preset": "custom",
+  "presets": {
+    "vertical": {
+      "det_model": "C:\\Lab\\pv-anomaly-detection\\App\\data\\model\\vertical\\det_v2.pt",
+      "cls_model": "C:\\Lab\\pv-anomaly-detection\\App\\data\\model\\vertical\\cls_v2.pt"
+    },
+    "horizontal": {
+      "det_model": "C:\\Lab\\pv-anomaly-detection\\App\\data\\model\\horizontal\\det_v2.pt",
+      "cls_model": "C:\\Lab\\pv-anomaly-detection\\App\\data\\model\\horizontal\\cls_v2.pt"
+    }
+  },
+  "paths": {
+    "det_model": "C:/Lab/pv-anomaly-detection/App/data/model/vertical/det_v2.pt",
+    "cls_model": "C:/Lab/pv-anomaly-detection/App/data/model/vertical/v6_x8_r6_300_100.pt",
+    "tracker": "bytetrack.yaml"
+  },
+  "inference": {
+    "device": "auto",
+    "det_conf": 0.25,
+    "det_iou": 0.45,
+    "classify_every": 3,
+    "batch": 64,
+    "neighbor_mode": "row",
+    "row_tolerance": 0.3,
+    "min_crop_size": 10,
+    "stale_after_frames": 300,
+    "codec": "mp4v"
+  },
+  "voting": {
+    "min_vote_confidence": 0.7,
+    "compare_op": "gt",
+    "strict_threshold": true,
+    "confirm_threshold": 10,
+    "anomaly_labels": [
+      "cluster_disconnection",
+      "hotspot",
+      "crack"
+    ]
+  },
+  "drawing": {
+    "show_collecting_panel": false,
+    "show_id": false,
+    "show_majority_label": true,
+    "show_vote_ratio": false,
+    "show_confirmed_prefix": false,
+    "line_width": 2,
+    "font_scale": 0.35,
+    "font_thickness": 1,
+    "show_text_background": true
+  },
+  "colors": {
+    "normal": [
+      0,
+      255,
+      0
+    ],
+    "cluster_disconnection": [
+      0,
+      0,
+      255
+    ],
+    "hotspot": [
+      0,
+      165,
+      255
+    ],
+    "crack": [
+      0,
+      255,
+      255
+    ]
+  }
+}
