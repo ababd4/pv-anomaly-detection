@@ -27,5 +27,8 @@ env/
 lab/
 pv-anomaly-detection/
 finetuning/datasets/
+finetuning/saved_video/
+finetuning/wip_datasets/
+finetuning/models/
 /test.py
 finetuning/outputs/**/*.json
