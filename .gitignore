@@ -7,8 +7,8 @@
 # 3. Gitで管理したいファイル（ホワイトリスト）だけを許可する
 !.gitignore
 !README.md
-!requirements.txt
 !pyproject.toml
+!uv.lock
 
 # ソースコード・設定ファイル
 !*.py

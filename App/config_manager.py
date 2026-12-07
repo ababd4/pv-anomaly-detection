@@ -21,6 +21,7 @@ DEFAULT_APP_CONFIG: dict[str, Any] = {
     "paths": {
         "det_model": str((BASE_DIR / "data/model/vertical/det_v2.pt").resolve()),
         "cls_model": str((BASE_DIR / "data/model/vertical/cls_v2.pt").resolve()),
+        "cls_model_type": "auto",  # "auto" | "image_only" | "two_stage"
         "tracker": "bytetrack.yaml",
     },
     "inference": {

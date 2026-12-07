@@ -358,6 +358,7 @@ class MainWindow(QMainWindow):
             save_app_config(self.app_config)
             self.add_log(
                 f"設定を保存しました (プリセット: {self.app_config['model_preset']}, "
+                f"分類形式: {self.app_config['paths'].get('cls_model_type', 'auto')}, "
                 f"閾値: {self.app_config['voting']['compare_op']} {self.app_config['voting']['min_vote_confidence']}, "
                 f"確定フレーム数: {self.app_config['voting']['confirm_threshold']})"
             )

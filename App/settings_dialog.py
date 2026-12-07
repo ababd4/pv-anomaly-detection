@@ -89,11 +89,17 @@ class SettingsDialog(QDialog):
 
         self.edit_cls_model = QLineEdit()
         btn_cls_browse = QPushButton("参照...")
-        btn_cls_browse.clicked.connect(lambda: self._browse_file(self.edit_cls_model, "2段階分類モデルを選択"))
+        btn_cls_browse.clicked.connect(lambda: self._browse_file(self.edit_cls_model, "異常分類モデルを選択"))
         row_cls = QHBoxLayout()
         row_cls.addWidget(self.edit_cls_model)
         row_cls.addWidget(btn_cls_browse)
-        form_model.addRow("異常分類モデル (best.pt):", row_cls)
+        form_model.addRow("異常分類モデル (.pt/.engine/.onnx):", row_cls)
+
+        self.combo_cls_type = QComboBox()
+        self.combo_cls_type.addItem("自動判別 (auto)", "auto")
+        self.combo_cls_type.addItem("画像のみ / YOLO分類モデル (image_only)", "image_only")
+        self.combo_cls_type.addItem("画像＋特徴量融合モデル (two_stage)", "two_stage")
+        form_model.addRow("分類モデル形式:", self.combo_cls_type)
 
         self.combo_tracker = QComboBox()
         self.combo_tracker.setEditable(True)
@@ -275,6 +281,8 @@ class SettingsDialog(QDialog):
         if path:
             target_edit.setText(path)
             self.combo_preset.setCurrentIndex(self.combo_preset.findData("custom"))
+            if target_edit is self.edit_cls_model:
+                self.combo_cls_type.setCurrentIndex(self.combo_cls_type.findData("auto"))
 
     def _on_preset_changed(self):
         preset_key = self.combo_preset.currentData()
@@ -284,6 +292,7 @@ class SettingsDialog(QDialog):
                 self.edit_det_model.setText(preset_data["det_model"])
             if preset_data.get("cls_model"):
                 self.edit_cls_model.setText(preset_data["cls_model"])
+            self.combo_cls_type.setCurrentIndex(self.combo_cls_type.findData("auto"))
 
     def _pick_color(self, key: str):
         bgr = self.color_values.get(key, [0, 255, 0])
@@ -309,6 +318,8 @@ class SettingsDialog(QDialog):
         paths = cfg["paths"]
         self.edit_det_model.setText(paths.get("det_model", ""))
         self.edit_cls_model.setText(paths.get("cls_model", ""))
+        cls_type_idx = self.combo_cls_type.findData(paths.get("cls_model_type", "auto"))
+        self.combo_cls_type.setCurrentIndex(max(0, cls_type_idx))
         self.combo_tracker.setCurrentText(paths.get("tracker", "bytetrack.yaml"))
 
         inf = cfg["inference"]
@@ -369,6 +380,7 @@ class SettingsDialog(QDialog):
         self.config["paths"] = {
             "det_model": self.edit_det_model.text().strip(),
             "cls_model": self.edit_cls_model.text().strip(),
+            "cls_model_type": self.combo_cls_type.currentData(),
             "tracker": self.combo_tracker.currentText().strip() or "bytetrack.yaml",
         }
         self.config["inference"] = {

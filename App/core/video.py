@@ -15,8 +15,26 @@ from ultralytics import YOLO
 
 
 # =====================================================================
-# 1. モデル定義（TwoStageFusionModel）
+# 1. モデル定義・ラベル正規化（TwoStageFusionModel / 標準YOLO分類モデル両対応）
 # =====================================================================
+
+def normalize_cls_label(label: str) -> str:
+    """
+    分類モデルのクラス名とアプリ設定ラベルの表記ゆれを統一する
+    例: 'cluster' -> 'cluster_disconnection', 'hot' -> 'hotspot'
+    """
+    key = str(label).strip().lower().replace(" ", "_")
+    aliases = {
+        "cluster": "cluster_disconnection",
+        "cluster_disconnection": "cluster_disconnection",
+        "hot": "hotspot",
+        "hot_spot": "hotspot",
+        "hotspot": "hotspot",
+        "crack": "crack",
+        "normal": "normal",
+    }
+    return aliases.get(key, key)
+
 
 def get_device(device_arg: str | None = None) -> torch.device:
     if device_arg and device_arg != "auto":
@@ -91,6 +109,7 @@ class TwoStageFusionModel(nn.Module):
         linear_name, old_linear = find_last_linear(image_model)
         self.image_feature_dim = old_linear.in_features
         self.linear_name = linear_name
+        self.metadata_dim = metadata_dim
         new_linear = nn.Linear(self.image_feature_dim, num_classes).to(device)
         nn.init.normal_(new_linear.weight, 0.0, 0.01)
         nn.init.zeros_(new_linear.bias)
@@ -98,16 +117,22 @@ class TwoStageFusionModel(nn.Module):
         _, target_linear = find_last_linear(image_model)
 
         self.extractor = ImageFeatureExtractorHook(image_model, target_linear)
-        self.metadata_encoder = nn.Sequential(
-            nn.Linear(metadata_dim, 32),
-            nn.BatchNorm1d(32),
-            nn.ReLU(inplace=True),
-            nn.Dropout(0.2),
-            nn.Linear(32, 32),
-            nn.ReLU(inplace=True),
-        )
+        if metadata_dim > 0:
+            self.metadata_encoder = nn.Sequential(
+                nn.Linear(metadata_dim, 32),
+                nn.BatchNorm1d(32),
+                nn.ReLU(inplace=True),
+                nn.Dropout(0.2),
+                nn.Linear(32, 32),
+                nn.ReLU(inplace=True),
+            )
+            classifier_in_dim = self.image_feature_dim + 32
+        else:
+            self.metadata_encoder = None
+            classifier_in_dim = self.image_feature_dim
+
         self.classifier = nn.Sequential(
-            nn.Linear(self.image_feature_dim + 32, 128),
+            nn.Linear(classifier_in_dim, 128),
             nn.ReLU(inplace=True),
             nn.Dropout(0.3),
             nn.Linear(128, num_classes),
@@ -116,10 +141,16 @@ class TwoStageFusionModel(nn.Module):
     def extract_image_features(self, images: torch.Tensor) -> torch.Tensor:
         return self.extractor(images)
 
-    def classify_features(self, image_features: torch.Tensor, metadata: torch.Tensor) -> torch.Tensor:
-        return self.classifier(torch.cat([image_features, self.metadata_encoder(metadata)], dim=1))
+    def classify_features(self, image_features: torch.Tensor, metadata: torch.Tensor | None = None) -> torch.Tensor:
+        if self.metadata_encoder is not None:
+            if metadata is None:
+                raise ValueError("metadata_dim > 0 のモデルには metadata テンソルが必要です。")
+            fused = torch.cat([image_features, self.metadata_encoder(metadata)], dim=1)
+        else:
+            fused = image_features
+        return self.classifier(fused)
 
-    def forward(self, images: torch.Tensor, metadata: torch.Tensor) -> torch.Tensor:
+    def forward(self, images: torch.Tensor, metadata: torch.Tensor | None = None) -> torch.Tensor:
         return self.classify_features(self.extract_image_features(images), metadata)
 
 
@@ -139,6 +170,7 @@ class TrackedPanel:
     width: int
     height: int
     det_conf: float
+    crop_bgr: np.ndarray
     crop_rgb: np.ndarray
     left_index: int | None = None
     right_index: int | None = None
@@ -200,36 +232,63 @@ class VoteState:
 
 @dataclass
 class LoadedClassifier:
-    model: TwoStageFusionModel
+    model_type: str  # "two_stage" | "image_only"
+    use_metadata: bool
     labels: list[str]
-    feature_columns: list[str]
     image_size: int
-    scaler_mean: np.ndarray
-    scaler_scale: np.ndarray
+    two_stage_model: TwoStageFusionModel | None = None
+    yolo_cls_model: YOLO | None = None
+    feature_columns: list[str] = field(default_factory=list)
+    scaler_mean: np.ndarray | None = None
+    scaler_scale: np.ndarray | None = None
 
 
-def load_two_stage_checkpoint(ckpt_path: Path, device: torch.device) -> LoadedClassifier:
-    if not ckpt_path.is_file():
-        raise FileNotFoundError(f"分類モデルが見つかりません: {ckpt_path}")
+def _load_image_only_yolo_classifier(ckpt_path: Path) -> LoadedClassifier:
+    yolo_cls = YOLO(str(ckpt_path), task="classify")
+    if getattr(yolo_cls, "task", None) != "classify":
+        raise ValueError(f"指定されたモデルは分類モデル(classify)ではありません: {ckpt_path} (task={yolo_cls.task})")
 
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    if "model_state_dict" not in ck:
-        raise ValueError(f"TwoStageFusionModel形式のチェックポイントではありません: {ckpt_path}")
+    names_dict = yolo_cls.names
+    if not isinstance(names_dict, dict) or not names_dict:
+        raise ValueError(f"分類モデルのクラス名を取得できませんでした: {ckpt_path}")
 
+    labels = [normalize_cls_label(names_dict[i]) for i in sorted(names_dict.keys())]
+
+    img_size = 224
+    overrides = getattr(yolo_cls, "overrides", None)
+    if isinstance(overrides, dict) and overrides.get("imgsz"):
+        raw_sz = overrides["imgsz"]
+        img_size = int(raw_sz[0] if isinstance(raw_sz, (list, tuple)) else raw_sz)
+
+    return LoadedClassifier(
+        model_type="image_only",
+        use_metadata=False,
+        labels=labels,
+        image_size=img_size,
+        yolo_cls_model=yolo_cls,
+    )
+
+
+def _load_two_stage_checkpoint(ckpt_path: Path, ck: dict[str, Any], device: torch.device) -> LoadedClassifier:
     scaler_info = ck.get("scaler")
     if scaler_info is None:
         scaler_json = ckpt_path.parent.parent / "feature_scaler.json"
         if scaler_json.is_file():
             scaler_info = json.loads(scaler_json.read_text(encoding="utf-8"))
-        else:
-            raise KeyError("チェックポイント内に scaler 情報が見つかりません。")
 
-    cols = list(scaler_info["feature_columns"])
-    mean = np.asarray(scaler_info["mean"], dtype=np.float32)
-    scale = np.asarray(scaler_info["scale"], dtype=np.float32)
-    scale = np.where(scale == 0, 1.0, scale)
+    if scaler_info is not None and scaler_info.get("feature_columns"):
+        cols = list(scaler_info["feature_columns"])
+        mean = np.asarray(scaler_info["mean"], dtype=np.float32)
+        scale = np.asarray(scaler_info["scale"], dtype=np.float32)
+        scale = np.where(scale == 0, 1.0, scale)
+        use_metadata = len(cols) > 0
+    else:
+        cols = []
+        mean = None
+        scale = None
+        use_metadata = False
 
-    labels = list(ck["labels"])
+    labels = [normalize_cls_label(lbl) for lbl in ck["labels"]]
     pretrained_raw = str(ck.get("pretrained_model", "yolo11n-cls.pt"))
     pretrained_resolved = resolve_pretrained_yolo_path(pretrained_raw, ckpt_path)
     img_size = int(ck.get("image_size", 224))
@@ -249,7 +308,49 @@ def load_two_stage_checkpoint(ckpt_path: Path, device: torch.device) -> LoadedCl
     for p in model.parameters():
         p.requires_grad = False
 
-    return LoadedClassifier(model, labels, cols, img_size, mean, scale)
+    return LoadedClassifier(
+        model_type="two_stage" if use_metadata else "image_only",
+        use_metadata=use_metadata,
+        labels=labels,
+        image_size=img_size,
+        two_stage_model=model,
+        feature_columns=cols,
+        scaler_mean=mean,
+        scaler_scale=scale,
+    )
+
+
+def load_classifier(ckpt_path: Path, device: torch.device, model_type_pref: str = "auto") -> LoadedClassifier:
+    """
+    特徴量あり(TwoStageFusionModel) と 特徴量なし(標準YOLO分類モデル) の両方を自動判別または指定でロードする
+    """
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"分類モデルが見つかりません: {ckpt_path}")
+
+    pref = (model_type_pref or "auto").strip().lower()
+    if pref == "image_only":
+        return _load_image_only_yolo_classifier(ckpt_path)
+
+    if ckpt_path.suffix.lower() != ".pt":
+        if pref == "two_stage":
+            raise ValueError(f"two_stage 形式は .pt チェックポイントのみ対応しています: {ckpt_path}")
+        return _load_image_only_yolo_classifier(ckpt_path)
+
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    is_two_stage_ckpt = (
+        isinstance(ck, dict)
+        and "model_state_dict" in ck
+        and str(ck.get("checkpoint_format", "two_stage")) == "two_stage"
+    )
+
+    if pref == "two_stage":
+        if not is_two_stage_ckpt:
+            raise ValueError(f"TwoStageFusionModel形式のチェックポイントではありません: {ckpt_path}")
+        return _load_two_stage_checkpoint(ckpt_path, ck, device)
+
+    if is_two_stage_ckpt:
+        return _load_two_stage_checkpoint(ckpt_path, ck, device)
+    return _load_image_only_yolo_classifier(ckpt_path)
 
 
 def extract_panels_from_frame(result, frame: np.ndarray, min_crop_size: int) -> list[TrackedPanel]:
@@ -268,6 +369,7 @@ def extract_panels_from_frame(result, frame: np.ndarray, min_crop_size: int) -> 
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0 or min(crop.shape[:2]) < min_crop_size:
             continue
+        crop_copy = np.ascontiguousarray(crop)
         panels.append(
             TrackedPanel(
                 track_id=int(tid),
@@ -280,7 +382,8 @@ def extract_panels_from_frame(result, frame: np.ndarray, min_crop_size: int) -> 
                 width=x2 - x1,
                 height=y2 - y1,
                 det_conf=float(conf),
-                crop_rgb=cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
+                crop_bgr=crop_copy,
+                crop_rgb=cv2.cvtColor(crop_copy, cv2.COLOR_BGR2RGB),
             )
         )
     return panels
@@ -347,6 +450,63 @@ def make_image_tensor_batch(panels: list[TrackedPanel], img_size: int, device: t
     return torch.stack(tensors).to(device, non_blocking=True)
 
 
+def predict_panel_probabilities(
+    classifier: LoadedClassifier,
+    panels: list[TrackedPanel],
+    frame_width: int,
+    frame_height: int,
+    batch_size: int,
+    device: torch.device,
+    device_text: str,
+) -> np.ndarray:
+    """
+    モデル種別に応じて各パネルのクラス予測確率 (N, num_classes) を返す
+    """
+    if classifier.two_stage_model is not None:
+        meta_tensor: torch.Tensor | None = None
+        if classifier.use_metadata:
+            assert classifier.scaler_mean is not None and classifier.scaler_scale is not None
+            raw_meta = np.asarray(
+                [[get_panel_feature(c, p, frame_width, frame_height) for c in classifier.feature_columns] for p in panels],
+                dtype=np.float32,
+            )
+            meta_tensor = torch.from_numpy(
+                ((raw_meta - classifier.scaler_mean) / classifier.scaler_scale).astype(np.float32)
+            ).to(device)
+
+        probs_list: list[np.ndarray] = []
+        with torch.inference_mode():
+            for start in range(0, len(panels), batch_size):
+                end = min(start + batch_size, len(panels))
+                img_batch = make_image_tensor_batch(panels[start:end], classifier.image_size, device)
+                feats = classifier.two_stage_model.extract_image_features(img_batch)
+                meta_slice = meta_tensor[start:end] if meta_tensor is not None else None
+                logits = classifier.two_stage_model.classify_features(feats, meta_slice)
+                probs_list.append(torch.softmax(logits, 1).cpu().numpy())
+        return np.concatenate(probs_list, axis=0)
+
+    if classifier.yolo_cls_model is not None:
+        probs_list = []
+        with torch.inference_mode():
+            for start in range(0, len(panels), batch_size):
+                end = min(start + batch_size, len(panels))
+                crops_bgr = [p.crop_bgr for p in panels[start:end]]
+                cls_results = classifier.yolo_cls_model.predict(
+                    source=crops_bgr,
+                    batch=len(crops_bgr),
+                    imgsz=classifier.image_size,
+                    device=device_text,
+                    verbose=False,
+                )
+                for res in cls_results:
+                    if res.probs is None:
+                        raise RuntimeError("YOLO分類モデルから確率出力(probs)を取得できませんでした。")
+                    probs_list.append(res.probs.data.detach().cpu().numpy())
+        return np.asarray(probs_list, dtype=np.float32)
+
+    raise RuntimeError("分類モデルが正しく初期化されていません。")
+
+
 # =====================================================================
 # 3. メイン動画作成関数（2パス推論・投票確定・遡及描画）
 # =====================================================================
@@ -358,7 +518,7 @@ def analyze_video_with_config(
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> tuple[str, float, dict[str, Any]]:
     """
-    2段階学習モデルを用いた動画解析・投票確定・遡及描画パイプライン
+    動画解析・投票確定・遡及描画パイプライン（特徴量あり/なし両モデル対応）
     """
     start_time = time.perf_counter()
 
@@ -366,10 +526,12 @@ def analyze_video_with_config(
     inf_cfg = config["inference"]
     vote_cfg = config["voting"]
     drawing = config["drawing"]
-    colors = {k: tuple(int(c) for c in v) for k, v in config["colors"].items()}
+    colors = {normalize_cls_label(k): tuple(int(c) for c in v) for k, v in config["colors"].items()}
 
     det_path = Path(paths_cfg["det_model"])
     cls_path = Path(paths_cfg["cls_model"])
+    cls_model_type = str(paths_cfg.get("cls_model_type", "auto"))
+
     if not det_path.is_file():
         raise FileNotFoundError(f"物体検出モデルが見つかりません: {det_path}")
     if not cls_path.is_file():
@@ -379,7 +541,7 @@ def analyze_video_with_config(
     device = get_device(device_pref)
     device_text = "cpu" if device.type == "cpu" else str(device.index if device.index is not None else 0)
 
-    classifier = load_two_stage_checkpoint(cls_path, device)
+    classifier = load_classifier(cls_path, device, model_type_pref=cls_model_type)
     detector = YOLO(str(det_path))
 
     cap = cv2.VideoCapture(str(input_video_path))
@@ -400,7 +562,10 @@ def analyze_video_with_config(
     compare_op = str(vote_cfg.get("compare_op", "gt")).lower()
     strict_th = bool(vote_cfg.get("strict_threshold", True))
     confirm_th = int(vote_cfg.get("confirm_threshold", 10))
-    anomaly_labels = set(vote_cfg.get("anomaly_labels", ["cluster_disconnection", "hotspot", "crack"]))
+    anomaly_labels = {
+        normalize_cls_label(lbl)
+        for lbl in vote_cfg.get("anomaly_labels", ["cluster_disconnection", "hotspot", "crack"])
+    }
 
     st_map: dict[int, VoteState] = {}
     archived_confirmed: dict[int, VoteState] = {}
@@ -426,27 +591,20 @@ def analyze_video_with_config(
                 verbose=False,
             )
             panels = extract_panels_from_frame(results[0], frame, int(inf_cfg.get("min_crop_size", 10))) if results else []
-            assign_panel_neighbors(panels, str(inf_cfg.get("neighbor_mode", "row")), float(inf_cfg.get("row_tolerance", 0.3)))
+            if classifier.use_metadata:
+                assign_panel_neighbors(panels, str(inf_cfg.get("neighbor_mode", "row")), float(inf_cfg.get("row_tolerance", 0.3)))
             frame_boxes.append([(p.track_id, p.x1, p.y1, p.x2, p.y2) for p in panels])
 
             if panels and (frame_idx % classify_every == 0):
-                raw_meta = np.asarray(
-                    [[get_panel_feature(c, p, width, height) for c in classifier.feature_columns] for p in panels],
-                    dtype=np.float32,
+                probs_all = predict_panel_probabilities(
+                    classifier=classifier,
+                    panels=panels,
+                    frame_width=width,
+                    frame_height=height,
+                    batch_size=batch_size,
+                    device=device,
+                    device_text=device_text,
                 )
-                meta_tensor = torch.from_numpy(
-                    ((raw_meta - classifier.scaler_mean) / classifier.scaler_scale).astype(np.float32)
-                ).to(device)
-
-                probs_list: list[np.ndarray] = []
-                with torch.inference_mode():
-                    for start in range(0, len(panels), batch_size):
-                        end = min(start + batch_size, len(panels))
-                        img_batch = make_image_tensor_batch(panels[start:end], classifier.image_size, device)
-                        feats = classifier.model.extract_image_features(img_batch)
-                        logits = classifier.model.classify_features(feats, meta_tensor[start:end])
-                        probs_list.append(torch.softmax(logits, 1).cpu().numpy())
-                probs_all = np.concatenate(probs_list, axis=0)
 
                 for p, prob_row in zip(panels, probs_all):
                     sorted_idx = np.argsort(prob_row)[::-1]
@@ -477,8 +635,8 @@ def analyze_video_with_config(
                 visible_ids = {p.track_id for p in panels}
                 for tid in list(st_map):
                     if tid not in visible_ids and (frame_idx - st_map[tid].last_seen_frame) > stale_after:
-                        if st_map[tid].confirmed_label is not None:
-                            archived_confirmed[tid] = st_map[tid]
+                        # normal や未確定パネルも消さずに描画用に退避する
+                        archived_confirmed[tid] = st_map[tid]
                         del st_map[tid]
 
             frame_idx += 1
@@ -570,6 +728,8 @@ def analyze_video_with_config(
         st.confirmed_label for st in archived_confirmed.values() if st.confirmed_label in anomaly_labels
     )
     summary = {
+        "cls_model_type": classifier.model_type,
+        "cls_labels": classifier.labels,
         "total_tracked_panels": len(archived_confirmed),
         "total_confirmed_anomalies": sum(confirmed_counts.values()),
         "confirmed_by_class": dict(confirmed_counts),

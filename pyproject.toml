@@ -1,0 +1,49 @@
+[project]
+name = "pv-anomaly-detection"
+version = "0.1.0"
+description = "PV Anomaly Detection Application and Model Training"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    # GPU / AI推論・学習 (CUDA 12.8)
+    "torch>=2.7.0",
+    "torchvision",
+    "torchaudio",
+    "ultralytics==8.4.38",
+    "onnx==1.21.0",
+    "onnxruntime-gpu==1.26.0",
+    "onnxslim==0.1.93",
+    "lap==0.5.13",
+
+    # デスクトップアプリ (GUI)
+    "PySide6==6.11.0",
+
+    # 画像・動画・データ処理
+    "opencv-python==4.13.0.92",
+    "moviepy==2.2.1",
+    "numpy==2.4.4",
+    "pandas==3.0.2",
+    "polars==1.39.3",
+    "scipy==1.17.1",
+    "scikit-learn==1.9.0",
+    "pillow==11.3.0",
+    "pyyaml==6.0.3",
+    "python-dotenv==1.2.2",
+    "requests==2.33.1",
+    "tqdm==4.70.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel==7.2.0",
+    "matplotlib==3.10.8",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128" }]
+torchvision = [{ index = "pytorch-cu128" }]
+torchaudio = [{ index = "pytorch-cu128" }]

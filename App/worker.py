@@ -57,6 +57,8 @@ class BackProcessWorker(QThread):
                 progress_callback=handle_progress,
             )
 
+            mode_label = "画像のみ(YOLO分類)" if summary.get("cls_model_type") == "image_only" else "画像＋特徴量(TwoStage)"
+            self.info_signal.emit(f"使用分類モデル: {mode_label} / クラス: {summary.get('cls_labels', [])}")
             self.info_signal.emit(
                 f"検出パネル総数: {summary['total_tracked_panels']} / "
                 f"異常確定数: {summary['total_confirmed_anomalies']} ({summary['confirmed_by_class']})"
