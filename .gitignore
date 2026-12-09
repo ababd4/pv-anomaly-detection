@@ -30,5 +30,6 @@ finetuning/datasets/
 finetuning/saved_video/
 finetuning/wip_datasets/
 finetuning/models/
+App/Project/
 /test.py
 finetuning/outputs/**/*.json

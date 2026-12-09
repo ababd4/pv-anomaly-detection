@@ -185,6 +185,7 @@ class VoteState:
     total_counts: Counter = field(default_factory=Counter)
     total_scores: dict[str, float] = field(default_factory=lambda: defaultdict(float))
     last_seen_frame: int = -1
+    last_prediction: tuple[str, float] | None = None
     confirmed_label: str | None = None
     confirmed_frame: int | None = None
     confirmed_ratio: float = 0.0
@@ -197,6 +198,7 @@ class VoteState:
             self.total_counts[lbl] += 1
             self.total_scores[lbl] += score
         self.last_seen_frame = frame_index
+        self.last_prediction = max(preds, key=lambda x: x[1])
 
     @property
     def active_frames(self) -> int:
@@ -228,6 +230,21 @@ class VoteState:
             self.confirmed_label = selected_lbl
             self.confirmed_frame = frame_index
             self.confirmed_ratio = float(selected_ratio)
+
+
+@dataclass
+class FrameDrawSnapshot:
+    track_id: int
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    state: VoteState | None
+    snap_label: str | None
+    snap_ratio: float
+    snap_votes: int
+    snap_is_collecting: bool
+    snap_now_pred: tuple[str, float] | None
 
 
 @dataclass
@@ -508,25 +525,154 @@ def predict_panel_probabilities(
 
 
 # =====================================================================
-# 3. メイン動画作成関数（2パス推論・投票確定・遡及描画）
+# 3. 共通フレームオーバーレイ描画関数（アプリ表示・動画書き出し共用）
 # =====================================================================
 
-def analyze_video_with_config(
+def render_frame_overlays(
+    frame: np.ndarray,
+    frame_idx: int,
+    analysis_data: dict[str, Any] | None,
+    config: dict[str, Any],
+) -> np.ndarray:
+    """
+    指定フレームのBGR画像に対し、保存済み解析結果(analysis_data)と描画設定(config)に基づいて
+    バウンディングボックス・ID・ラベルを描画して返す。
+    """
+    if analysis_data is None:
+        return frame
+
+    frames_list = analysis_data.get("frames")
+    if not frames_list or frame_idx < 0 or frame_idx >= len(frames_list):
+        return frame
+
+    snaps = frames_list[frame_idx]
+    if not snaps:
+        return frame
+
+    tracks_dict: dict[str, Any] = analysis_data.get("tracks", {})
+    vote_cfg = config.get("voting", {})
+    drawing = config.get("drawing", {})
+    colors = {normalize_cls_label(k): tuple(int(c) for c in v) for k, v in config.get("colors", {}).items()}
+    visible_classes = {
+        normalize_cls_label(k): bool(v)
+        for k, v in drawing.get("visible_classes", {}).items()
+    }
+    anomaly_labels = {
+        normalize_cls_label(lbl)
+        for lbl in vote_cfg.get("anomaly_labels", ["cluster_disconnection", "hotspot", "crack"])
+    }
+
+    retroactive_anomaly = bool(drawing.get("retroactive_anomaly", True))
+    show_collecting = bool(drawing.get("show_collecting_panel", False))
+    show_box = bool(drawing.get("show_box", True))
+    show_id = bool(drawing.get("show_id", True))
+    show_majority_label = bool(drawing.get("show_majority_label", True))
+    show_vote_ratio = bool(drawing.get("show_vote_ratio", False))
+    show_current_pred = bool(drawing.get("show_current_prediction", False))
+    show_confirmed_prefix = bool(drawing.get("show_confirmed_prefix", False))
+    show_text_bg = bool(drawing.get("show_text_background", True))
+    line_width = int(drawing.get("line_width", 2))
+    font_scale = float(drawing.get("font_scale", 0.35))
+    font_thickness = int(drawing.get("font_thickness", 1))
+
+    out = frame.copy()
+    height, width = out.shape[:2]
+
+    for snap in snaps:
+        tid = int(snap["track_id"])
+        tinfo = tracks_dict.get(str(tid))
+        confirmed_label = tinfo.get("confirmed_label") if tinfo else None
+        confirmed_frame = tinfo.get("confirmed_frame") if tinfo else None
+        confirmed_ratio = float(tinfo.get("confirmed_ratio", 0.0)) if tinfo else 0.0
+        total_votes = int(tinfo.get("total_votes", snap.get("snap_votes", 0))) if tinfo else int(snap.get("snap_votes", 0))
+
+        is_confirmed_anomaly = (
+            confirmed_label is not None
+            and normalize_cls_label(confirmed_label) in anomaly_labels
+        )
+        apply_confirmed = is_confirmed_anomaly and (
+            retroactive_anomaly
+            or (confirmed_frame is not None and frame_idx >= int(confirmed_frame))
+        )
+
+        if apply_confirmed:
+            class_key = normalize_cls_label(str(confirmed_label))
+            prefix = "confirmed_" if show_confirmed_prefix else ""
+            disp_lbl = f"{prefix}{class_key}"
+            color = colors.get(class_key, (0, 0, 255))
+            ratio, vcnt = confirmed_ratio, total_votes
+        else:
+            snap_is_collecting = bool(snap.get("snap_is_collecting", True))
+            snap_label = snap.get("snap_label")
+            if snap_is_collecting or snap_label is None:
+                if not show_collecting:
+                    continue
+                class_key = "collecting"
+                disp_lbl = "collecting"
+                color = (0, 255, 255)
+                ratio, vcnt = 0.0, int(snap.get("snap_votes", 0))
+            else:
+                class_key = normalize_cls_label(str(snap_label))
+                disp_lbl = class_key
+                color = colors.get(class_key, (0, 255, 0))
+                ratio, vcnt = float(snap.get("snap_ratio", 0.0)), int(snap.get("snap_votes", 0))
+
+        if class_key != "collecting" and not visible_classes.get(class_key, True):
+            continue
+
+        x1, y1, x2, y2 = int(snap["x1"]), int(snap["y1"]), int(snap["x2"]), int(snap["y2"])
+
+        if show_box:
+            cv2.rectangle(out, (x1, y1), (x2, y2), color, line_width)
+
+        text_parts = []
+        if show_id:
+            text_parts.append(f"ID:{tid}")
+        if show_majority_label:
+            text_parts.append(disp_lbl)
+        if show_vote_ratio:
+            text_parts.append(f"{ratio:.2f}({vcnt})")
+        now_pred = snap.get("snap_now_pred")
+        if show_current_pred and now_pred is not None and len(now_pred) >= 2:
+            text_parts.append(f"now:{now_pred[0]}:{float(now_pred[1]):.2f}")
+
+        if text_parts:
+            txt = " ".join(text_parts)
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            (tw, th_px), base_px = cv2.getTextSize(txt, font, font_scale, font_thickness)
+            tx, ty = x1, max(th_px + 4, y1 - 3)
+            if show_text_bg:
+                cv2.rectangle(
+                    out,
+                    (tx, ty - th_px - 4),
+                    (min(width - 1, tx + tw + 4), ty + base_px),
+                    (0, 0, 0),
+                    -1,
+                )
+            cv2.putText(out, txt, (tx + 2, ty - 2), font, font_scale, color, font_thickness, cv2.LINE_AA)
+
+    return out
+
+
+# =====================================================================
+# 4. 解析専用パイプライン（動画ファイルは作成せずJSONとしてプロジェクト保存）
+# =====================================================================
+
+def run_video_analysis(
     input_video_path: str,
-    output_video_path: str,
+    analysis_json_path: str,
     config: dict[str, Any],
     progress_callback: Callable[[int, int, str], None] | None = None,
-) -> tuple[str, float, dict[str, Any]]:
+) -> tuple[dict[str, Any], float]:
     """
-    動画解析・投票確定・遡及描画パイプライン（特徴量あり/なし両モデル対応）
+    動画に対して検出・トラッキング・異常分類・投票確定を実行し、
+    MP4動画ではなく解析結果データ(analysis_results.json)を保存する。
     """
     start_time = time.perf_counter()
 
     paths_cfg = config["paths"]
     inf_cfg = config["inference"]
     vote_cfg = config["voting"]
-    drawing = config["drawing"]
-    colors = {normalize_cls_label(k): tuple(int(c) for c in v) for k, v in config["colors"].items()}
 
     det_path = Path(paths_cfg["det_model"])
     cls_path = Path(paths_cfg["cls_model"])
@@ -568,12 +714,11 @@ def analyze_video_with_config(
     }
 
     st_map: dict[int, VoteState] = {}
-    archived_confirmed: dict[int, VoteState] = {}
-    frame_boxes: list[list[tuple[int, int, int, int, int]]] = []
+    all_states: dict[int, VoteState] = {}
+    track_first_frame: dict[int, int] = {}
+    track_last_frame: dict[int, int] = {}
+    serialized_frames: list[list[dict[str, Any]]] = []
 
-    # -----------------------------------------------------------------
-    # Pass 1: 物体検出・トラッキング & 分類推論・投票
-    # -----------------------------------------------------------------
     frame_idx = 0
     try:
         while True:
@@ -592,8 +737,11 @@ def analyze_video_with_config(
             )
             panels = extract_panels_from_frame(results[0], frame, int(inf_cfg.get("min_crop_size", 10))) if results else []
             if classifier.use_metadata:
-                assign_panel_neighbors(panels, str(inf_cfg.get("neighbor_mode", "row")), float(inf_cfg.get("row_tolerance", 0.3)))
-            frame_boxes.append([(p.track_id, p.x1, p.y1, p.x2, p.y2) for p in panels])
+                assign_panel_neighbors(
+                    panels,
+                    str(inf_cfg.get("neighbor_mode", "row")),
+                    float(inf_cfg.get("row_tolerance", 0.3)),
+                )
 
             if panels and (frame_idx % classify_every == 0):
                 probs_all = predict_panel_probabilities(
@@ -626,113 +774,207 @@ def analyze_video_with_config(
                         preds = [(classifier.labels[top_i], float(prob_row[top_i]))]
 
                     st = st_map.setdefault(p.track_id, VoteState())
+                    all_states[p.track_id] = st
                     st.add_batch(preds, frame_idx)
                     st.update_confirmation(frame_idx, anomaly_labels, confirm_th)
-                    if st.confirmed_label is not None:
-                        archived_confirmed[p.track_id] = st
+
+            frame_items: list[dict[str, Any]] = []
+            for p in panels:
+                if p.track_id not in track_first_frame:
+                    track_first_frame[p.track_id] = frame_idx
+                track_last_frame[p.track_id] = frame_idx
+
+                st = st_map.get(p.track_id)
+                if st is None:
+                    frame_items.append({
+                        "track_id": int(p.track_id),
+                        "x1": int(p.x1),
+                        "y1": int(p.y1),
+                        "x2": int(p.x2),
+                        "y2": int(p.y2),
+                        "cx": round(float(p.cx), 2),
+                        "cy": round(float(p.cy), 2),
+                        "snap_label": None,
+                        "snap_ratio": 0.0,
+                        "snap_votes": 0,
+                        "snap_is_collecting": True,
+                        "snap_now_pred": None,
+                    })
+                else:
+                    maj_lbl, ratio, vcnt = st.winner()
+                    frame_items.append({
+                        "track_id": int(p.track_id),
+                        "x1": int(p.x1),
+                        "y1": int(p.y1),
+                        "x2": int(p.x2),
+                        "y2": int(p.y2),
+                        "cx": round(float(p.cx), 2),
+                        "cy": round(float(p.cy), 2),
+                        "snap_label": maj_lbl,
+                        "snap_ratio": round(float(ratio), 4),
+                        "snap_votes": int(vcnt),
+                        "snap_is_collecting": (maj_lbl is None),
+                        "snap_now_pred": [st.last_prediction[0], round(float(st.last_prediction[1]), 4)]
+                        if st.last_prediction is not None
+                        else None,
+                    })
+            serialized_frames.append(frame_items)
 
             if stale_after > 0:
                 visible_ids = {p.track_id for p in panels}
                 for tid in list(st_map):
                     if tid not in visible_ids and (frame_idx - st_map[tid].last_seen_frame) > stale_after:
-                        # normal や未確定パネルも消さずに描画用に退避する
-                        archived_confirmed[tid] = st_map[tid]
+                        all_states[tid] = st_map[tid]
                         del st_map[tid]
 
             frame_idx += 1
             if progress_callback and (frame_idx % 10 == 0 or frame_idx == total_frames):
-                progress_callback(frame_idx, max(total_frames, frame_idx), "Pass 1/2: 検出・分類推論")
+                progress_callback(frame_idx, max(total_frames, frame_idx), "異常検知・分類推論")
     finally:
         cap.release()
 
     for tid, st in st_map.items():
-        archived_confirmed[tid] = st
+        all_states[tid] = st
 
-    # -----------------------------------------------------------------
-    # Pass 2: 確定した異常ラベルを動画冒頭から遡及描画してMP4保存
-    # -----------------------------------------------------------------
-    out_path = Path(output_video_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fourcc = cv2.VideoWriter_fourcc(*str(inf_cfg.get("codec", "mp4v")))
-
-    cap_draw = cv2.VideoCapture(str(input_video_path))
-    writer = cv2.VideoWriter(str(out_path), fourcc, fps, (width, height))
-    if not writer.isOpened():
-        cap_draw.release()
-        raise RuntimeError(f"出力動画ファイルを開けません: {out_path}")
-
-    try:
-        for draw_idx in range(frame_idx):
-            ok, frame = cap_draw.read()
-            if not ok:
-                break
-
-            boxes_in_frame = frame_boxes[draw_idx]
-            for tid, x1, y1, x2, y2 in boxes_in_frame:
-                st = archived_confirmed.get(tid)
-                if st is None:
-                    continue
-
-                if st.confirmed_label in anomaly_labels:
-                    prefix = "confirmed_" if drawing.get("show_confirmed_prefix", False) else ""
-                    disp_lbl = f"{prefix}{st.confirmed_label}"
-                    color = colors.get(st.confirmed_label, (0, 0, 255))
-                    ratio, vcnt = st.confirmed_ratio, len(st.history)
-                else:
-                    maj_lbl, ratio, vcnt = st.winner()
-                    if maj_lbl is None:
-                        if not drawing.get("show_collecting_panel", False):
-                            continue
-                        disp_lbl = "collecting"
-                        color = (0, 255, 255)
-                    else:
-                        disp_lbl = maj_lbl
-                        color = colors.get(maj_lbl, (0, 255, 0))
-
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, int(drawing.get("line_width", 2)))
-                text_parts = []
-                if drawing.get("show_id", False):
-                    text_parts.append(f"ID:{tid}")
-                if drawing.get("show_majority_label", False):
-                    text_parts.append(disp_lbl)
-                if drawing.get("show_vote_ratio", False):
-                    text_parts.append(f"{ratio:.2f}({vcnt})")
-
-                if text_parts:
-                    txt = " ".join(text_parts)
-                    font = cv2.FONT_HERSHEY_SIMPLEX
-                    sc = float(drawing.get("font_scale", 0.35))
-                    th = int(drawing.get("font_thickness", 1))
-                    (tw, th_px), base_px = cv2.getTextSize(txt, font, sc, th)
-                    tx, ty = x1, max(th_px + 4, y1 - 3)
-                    if drawing.get("show_text_background", True):
-                        cv2.rectangle(
-                            frame,
-                            (tx, ty - th_px - 4),
-                            (min(width - 1, tx + tw + 4), ty + base_px),
-                            (0, 0, 0),
-                            -1,
-                        )
-                    cv2.putText(frame, txt, (tx + 2, ty - 2), font, sc, color, th, cv2.LINE_AA)
-
-            writer.write(frame)
-            if progress_callback and ((draw_idx + 1) % 15 == 0 or (draw_idx + 1) == frame_idx):
-                progress_callback(draw_idx + 1, frame_idx, "Pass 2/2: 遡及描画・動画書き出し")
-    finally:
-        cap_draw.release()
-        writer.release()
-
-    elapsed_time = time.perf_counter() - start_time
+    all_track_ids = sorted(set(all_states.keys()) | set(track_first_frame.keys()))
+    tracks_payload: dict[str, Any] = {}
+    for tid in all_track_ids:
+        st = all_states.get(tid)
+        if st is not None:
+            w_lbl, w_ratio, w_votes = st.winner()
+            tracks_payload[str(tid)] = {
+                "track_id": int(tid),
+                "confirmed_label": st.confirmed_label,
+                "confirmed_frame": st.confirmed_frame,
+                "confirmed_ratio": round(float(st.confirmed_ratio), 4),
+                "winner_label": w_lbl,
+                "winner_ratio": round(float(w_ratio), 4),
+                "total_votes": int(w_votes),
+                "first_frame": int(track_first_frame.get(tid, 0)),
+                "last_frame": int(track_last_frame.get(tid, 0)),
+            }
+        else:
+            tracks_payload[str(tid)] = {
+                "track_id": int(tid),
+                "confirmed_label": None,
+                "confirmed_frame": None,
+                "confirmed_ratio": 0.0,
+                "winner_label": None,
+                "winner_ratio": 0.0,
+                "total_votes": 0,
+                "first_frame": int(track_first_frame.get(tid, 0)),
+                "last_frame": int(track_last_frame.get(tid, 0)),
+            }
 
     confirmed_counts = Counter(
-        st.confirmed_label for st in archived_confirmed.values() if st.confirmed_label in anomaly_labels
+        st.confirmed_label for st in all_states.values() if st.confirmed_label in anomaly_labels
     )
     summary = {
         "cls_model_type": classifier.model_type,
         "cls_labels": classifier.labels,
-        "total_tracked_panels": len(archived_confirmed),
+        "total_tracked_panels": len(all_track_ids),
         "total_confirmed_anomalies": sum(confirmed_counts.values()),
         "confirmed_by_class": dict(confirmed_counts),
     }
 
-    return str(out_path), elapsed_time, summary
+    analysis_data: dict[str, Any] = {
+        "version": 1,
+        "video_path": str(input_video_path),
+        "video_meta": {
+            "fps": fps,
+            "width": width,
+            "height": height,
+            "total_frames": frame_idx,
+        },
+        "summary": summary,
+        "tracks": tracks_payload,
+        "frames": serialized_frames,
+    }
+
+    json_out = Path(analysis_json_path)
+    json_out.parent.mkdir(parents=True, exist_ok=True)
+    json_out.write_text(json.dumps(analysis_data, ensure_ascii=False), encoding="utf-8")
+
+    elapsed_time = time.perf_counter() - start_time
+    return analysis_data, elapsed_time
+
+
+# =====================================================================
+# 5. エクスポート用動画書き出し（保存済み解析結果から高速レンダリング）
+# =====================================================================
+
+def export_annotated_video(
+    input_video_path: str,
+    output_video_path: str,
+    analysis_data: dict[str, Any] | None,
+    config: dict[str, Any],
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> tuple[str, float]:
+    """
+    保存済みの解析結果(analysis_data)を用いて、枠・ラベル重畳済みのMP4動画を書き出す。
+    出力ボタン押下時に呼び出される。
+    """
+    start_time = time.perf_counter()
+    inf_cfg = config.get("inference", {})
+
+    cap = cv2.VideoCapture(str(input_video_path))
+    if not cap.isOpened():
+        raise ValueError(f"動画が開けませんでした: {input_video_path}")
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    out_path = Path(output_video_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fourcc = cv2.VideoWriter_fourcc(*str(inf_cfg.get("codec", "mp4v")))
+
+    writer = cv2.VideoWriter(str(out_path), fourcc, fps, (width, height))
+    if not writer.isOpened():
+        cap.release()
+        raise RuntimeError(f"出力動画ファイルを開けません: {out_path}")
+
+    frame_idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            rendered = render_frame_overlays(frame, frame_idx, analysis_data, config)
+            writer.write(rendered)
+            frame_idx += 1
+            if progress_callback and (frame_idx % 15 == 0 or frame_idx == total_frames):
+                progress_callback(frame_idx, max(total_frames, frame_idx), "動画書き出し")
+    finally:
+        cap.release()
+        writer.release()
+
+    elapsed_time = time.perf_counter() - start_time
+    return str(out_path), elapsed_time
+
+
+def analyze_video_with_config(
+    input_video_path: str,
+    output_video_path: str,
+    config: dict[str, Any],
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> tuple[str, float, dict[str, Any]]:
+    """
+    後方互換用ラッパー: 解析＋動画書き出しを一括実行する
+    """
+    temp_json = str(Path(output_video_path).with_suffix(".analysis.json"))
+    analysis_data, t1 = run_video_analysis(
+        input_video_path=input_video_path,
+        analysis_json_path=temp_json,
+        config=config,
+        progress_callback=progress_callback,
+    )
+    out_path, t2 = export_annotated_video(
+        input_video_path=input_video_path,
+        output_video_path=output_video_path,
+        analysis_data=analysis_data,
+        config=config,
+        progress_callback=progress_callback,
+    )
+    return out_path, t1 + t2, analysis_data["summary"]

@@ -10,12 +10,14 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -30,13 +32,21 @@ class SettingsDialog(QDialog):
     動画作成・異常判定・描画の詳細設定ダイアログ
     """
 
+    CLASS_DISPLAY_ITEMS = [
+        ("normal", "正常 (normal)"),
+        ("cluster_disconnection", "クラスタ断線 (cluster_disconnection)"),
+        ("hotspot", "ホットスポット (hotspot)"),
+        ("crack", "クラック (crack)"),
+    ]
+
     def __init__(self, current_config: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("動画作成・異常判定 詳細設定")
-        self.resize(680, 560)
+        self.resize(700, 620)
         self.config = copy.deepcopy(current_config)
         self.color_values: dict[str, list[int]] = copy.deepcopy(self.config["colors"])
         self.color_buttons: dict[str, QPushButton] = {}
+        self.class_visible_checks: dict[str, QCheckBox] = {}
 
         self._build_ui()
         self._load_values_to_ui(self.config)
@@ -204,7 +214,8 @@ class SettingsDialog(QDialog):
         layout.addWidget(grp_vote)
 
         note = QLabel(
-            "※ 2パス処理により、動画後半で異常が確定したパネルも、動画冒頭（最初の検出フレーム）から遡及して描画されます。"
+            "※ 異常確定閾値に達したパネルのみ、動画冒頭（最初の検出フレーム）から遡及して描画されます。\n"
+            "※ 正常または未確定のパネルは、各フレーム時点での判定結果が表示されます。"
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #555; padding: 6px;")
@@ -213,14 +224,48 @@ class SettingsDialog(QDialog):
         return tab
 
     def _create_drawing_tab(self) -> QWidget:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
 
-        grp_disp = QGroupBox("枠・ラベル表示オプション")
+        container = QWidget()
+        layout = QVBoxLayout(container)
+
+        # 1. 表示するクラスの選択グループ
+        grp_classes = QGroupBox("動画に表示するクラス（チェックを外すと非表示）")
+        cls_layout = QVBoxLayout(grp_classes)
+
+        grid_cls = QGridLayout()
+        for idx, (key, text) in enumerate(self.CLASS_DISPLAY_ITEMS):
+            chk = QCheckBox(text)
+            self.class_visible_checks[key] = chk
+            grid_cls.addWidget(chk, idx // 2, idx % 2)
+        cls_layout.addLayout(grid_cls)
+
+        btn_row_cls = QHBoxLayout()
+        btn_all_on = QPushButton("すべて表示")
+        btn_all_on.clicked.connect(lambda: self._set_all_classes_visible(True))
+        btn_anomaly_only = QPushButton("異常クラスのみ表示")
+        btn_anomaly_only.clicked.connect(self._set_anomaly_classes_only)
+        btn_row_cls.addWidget(btn_all_on)
+        btn_row_cls.addWidget(btn_anomaly_only)
+        btn_row_cls.addStretch()
+        cls_layout.addLayout(btn_row_cls)
+
+        layout.addWidget(grp_classes)
+
+        # 2. ID・ラベル・枠線の表示オプション
+        grp_disp = QGroupBox("ID・ラベル・枠線表示オプション")
         form_disp = QFormLayout(grp_disp)
 
-        self.chk_show_collecting = QCheckBox("判定未確定（収集中）のパネルも枠を描画する")
+        self.chk_retroactive_anomaly = QCheckBox("異常確定したパネルを動画の最初から遡及表示する")
+        form_disp.addRow("", self.chk_retroactive_anomaly)
+
+        self.chk_show_collecting = QCheckBox("判定未確定（収集中）のパネルも描画する")
         form_disp.addRow("", self.chk_show_collecting)
+
+        self.chk_show_box = QCheckBox("パネルの枠線（バウンディングボックス）を描画する")
+        form_disp.addRow("", self.chk_show_box)
 
         self.chk_show_id = QCheckBox("トラッキングIDを表示する (ID:xx)")
         form_disp.addRow("", self.chk_show_id)
@@ -230,6 +275,9 @@ class SettingsDialog(QDialog):
 
         self.chk_show_ratio = QCheckBox("投票率・投票数を表示する")
         form_disp.addRow("", self.chk_show_ratio)
+
+        self.chk_show_current_pred = QCheckBox("各フレーム単体のリアルタイム予測を表示する (now:...)")
+        form_disp.addRow("", self.chk_show_current_pred)
 
         self.chk_show_confirmed_prefix = QCheckBox("確定異常ラベルに 'confirmed_' 接頭辞を付ける")
         form_disp.addRow("", self.chk_show_confirmed_prefix)
@@ -253,26 +301,31 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(grp_disp)
 
-        # 色設定グループ
+        # 3. 色設定グループ
         grp_color = QGroupBox("クラス別枠線カラー設定（クリックで色選択）")
         form_color = QFormLayout(grp_color)
 
-        color_labels = [
-            ("normal", "正常 (normal):"),
-            ("cluster_disconnection", "クラスタ断線 (cluster_disconnection):"),
-            ("hotspot", "ホットスポット (hotspot):"),
-            ("crack", "クラック (crack):"),
-        ]
-        for key, label_text in color_labels:
+        for key, label_text in self.CLASS_DISPLAY_ITEMS:
             btn = QPushButton()
             btn.setFixedWidth(140)
             btn.clicked.connect(lambda _=False, k=key: self._pick_color(k))
             self.color_buttons[key] = btn
-            form_color.addRow(label_text, btn)
+            form_color.addRow(f"{label_text}:", btn)
 
         layout.addWidget(grp_color)
         layout.addStretch()
-        return tab
+
+        scroll.setWidget(container)
+        return scroll
+
+    def _set_all_classes_visible(self, visible: bool):
+        for chk in self.class_visible_checks.values():
+            chk.setChecked(visible)
+
+    def _set_anomaly_classes_only(self):
+        anomaly_set = {x.strip() for x in self.edit_anomaly_labels.text().split(",") if x.strip()}
+        for key, chk in self.class_visible_checks.items():
+            chk.setChecked(key in anomaly_set)
 
     def _browse_file(self, target_edit: QLineEdit, title: str):
         path, _ = QFileDialog.getOpenFileName(
@@ -346,10 +399,17 @@ class SettingsDialog(QDialog):
         self.edit_anomaly_labels.setText(", ".join(vote.get("anomaly_labels", ["cluster_disconnection", "hotspot", "crack"])))
 
         drw = cfg["drawing"]
+        vis_cls = drw.get("visible_classes", {})
+        for key, chk in self.class_visible_checks.items():
+            chk.setChecked(bool(vis_cls.get(key, True)))
+
+        self.chk_retroactive_anomaly.setChecked(bool(drw.get("retroactive_anomaly", True)))
         self.chk_show_collecting.setChecked(bool(drw.get("show_collecting_panel", False)))
+        self.chk_show_box.setChecked(bool(drw.get("show_box", True)))
         self.chk_show_id.setChecked(bool(drw.get("show_id", True)))
         self.chk_show_label.setChecked(bool(drw.get("show_majority_label", True)))
         self.chk_show_ratio.setChecked(bool(drw.get("show_vote_ratio", False)))
+        self.chk_show_current_pred.setChecked(bool(drw.get("show_current_prediction", False)))
         self.chk_show_confirmed_prefix.setChecked(bool(drw.get("show_confirmed_prefix", False)))
         self.chk_show_text_bg.setChecked(bool(drw.get("show_text_background", True)))
         self.spin_line_width.setValue(int(drw.get("line_width", 2)))
@@ -403,10 +463,14 @@ class SettingsDialog(QDialog):
             "anomaly_labels": anomaly_list,
         }
         self.config["drawing"] = {
+            "visible_classes": {key: bool(chk.isChecked()) for key, chk in self.class_visible_checks.items()},
+            "retroactive_anomaly": bool(self.chk_retroactive_anomaly.isChecked()),
             "show_collecting_panel": bool(self.chk_show_collecting.isChecked()),
+            "show_box": bool(self.chk_show_box.isChecked()),
             "show_id": bool(self.chk_show_id.isChecked()),
             "show_majority_label": bool(self.chk_show_label.isChecked()),
             "show_vote_ratio": bool(self.chk_show_ratio.isChecked()),
+            "show_current_prediction": bool(self.chk_show_current_pred.isChecked()),
             "show_confirmed_prefix": bool(self.chk_show_confirmed_prefix.isChecked()),
             "line_width": int(self.spin_line_width.value()),
             "font_scale": float(self.spin_font_scale.value()),

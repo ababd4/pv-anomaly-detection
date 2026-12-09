@@ -40,12 +40,21 @@
     ]
   },
   "drawing": {
+    "visible_classes": {
+      "normal": false,
+      "cluster_disconnection": true,
+      "hotspot": true,
+      "crack": true
+    },
+    "retroactive_anomaly": true,
     "show_collecting_panel": false,
+    "show_box": true,
     "show_id": false,
     "show_majority_label": true,
     "show_vote_ratio": false,
+    "show_current_prediction": false,
     "show_confirmed_prefix": false,
-    "line_width": 2,
+    "line_width": 1,
     "font_scale": 0.35,
     "font_thickness": 1,
     "show_text_background": true

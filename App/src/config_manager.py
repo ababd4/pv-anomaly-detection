@@ -4,23 +4,24 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
+APP_DIR = BASE_DIR.parent
 CONFIG_FILE_PATH = BASE_DIR / "app_config.json"
 
 DEFAULT_APP_CONFIG: dict[str, Any] = {
     "model_preset": "vertical",  # "vertical" | "horizontal" | "custom"
     "presets": {
         "vertical": {
-            "det_model": str((BASE_DIR / "data/model/vertical/det_v2.pt").resolve()),
-            "cls_model": str((BASE_DIR / "data/model/vertical/cls_v2.pt").resolve()),
+            "det_model": str((APP_DIR / "data/model/vertical/det_v2.pt").resolve()),
+            "cls_model": str((APP_DIR / "data/model/vertical/cls_v2.pt").resolve()),
         },
         "horizontal": {
-            "det_model": str((BASE_DIR / "data/model/horizontal/det_v2.pt").resolve()),
-            "cls_model": str((BASE_DIR / "data/model/horizontal/cls_v2.pt").resolve()),
+            "det_model": str((APP_DIR / "data/model/horizontal/det_v2.pt").resolve()),
+            "cls_model": str((APP_DIR / "data/model/horizontal/cls_v2.pt").resolve()),
         },
     },
     "paths": {
-        "det_model": str((BASE_DIR / "data/model/vertical/det_v2.pt").resolve()),
-        "cls_model": str((BASE_DIR / "data/model/vertical/cls_v2.pt").resolve()),
+        "det_model": str((APP_DIR / "data/model/vertical/det_v2.pt").resolve()),
+        "cls_model": str((APP_DIR / "data/model/vertical/cls_v2.pt").resolve()),
         "cls_model_type": "auto",  # "auto" | "image_only" | "two_stage"
         "tracker": "bytetrack.yaml",
     },
@@ -44,10 +45,19 @@ DEFAULT_APP_CONFIG: dict[str, Any] = {
         "anomaly_labels": ["cluster_disconnection", "hotspot", "crack"],
     },
     "drawing": {
+        "visible_classes": {
+            "normal": True,
+            "cluster_disconnection": True,
+            "hotspot": True,
+            "crack": True,
+        },
+        "retroactive_anomaly": True,
         "show_collecting_panel": False,
+        "show_box": True,
         "show_id": True,
         "show_majority_label": True,
         "show_vote_ratio": False,
+        "show_current_prediction": False,
         "show_confirmed_prefix": False,
         "line_width": 2,
         "font_scale": 0.35,

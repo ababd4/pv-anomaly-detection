@@ -1,0 +1,1658 @@
+import bisect
+import csv
+import math
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import PySide6
+from PySide6.QtCore import QObject, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QKeySequence,
+    QPainter,
+    QPageSize,
+    QPdfWriter,
+    QPen,
+    QShortcut,
+    QTextCursor,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGraphicsRectItem,
+    QGraphicsScene,
+    QGraphicsSimpleTextItem,
+    QGraphicsView,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from config_manager import load_app_config, save_app_config
+from core.video import normalize_cls_label
+from frame_player import FrameSequenceWidget
+from project_manager import ProjectManager, ProjectState
+from settings_dialog import SettingsDialog
+from spatial_mapper import (
+    get_live_frame_anomalies,
+    map_anomalies_to_nearest_panels,
+    normalize_panel_category,
+)
+from worker import AnalysisProcessWorker, ExportVideoWorker, LocationProcessWorker
+
+# =====================================================================
+# 定数設定
+# =====================================================================
+WINDOW_WIDTH = 1660
+WINDOW_HEIGHT = 860
+
+PANEL_WIDTH_ID1 = 75
+PANEL_HEIGHT_ID1 = 40
+PANEL_WIDTH_ID2 = 24
+PANEL_HEIGHT_ID2 = 12.8
+
+DRONE_WIDTH_ID1 = 1184.192004
+DRONE_HEIGHT_ID1 = 1494.789126
+DRONE_WIDTH_ID2 = 380.0
+DRONE_HEIGHT_ID2 = 500.0
+
+BASE_DIR = Path(__file__).resolve().parent
+APP_DIR = BASE_DIR.parent
+DEFAULT_PROJECTS_DIR = APP_DIR / "Project"
+DEFAULT_OUTPUT_DIR = APP_DIR / "Output"
+
+PANEL_ID1_PATH = str(APP_DIR / "data" / "ID1.csv")
+PANEL_ID2_1_PATH = str(APP_DIR / "data" / "ID2_1.csv")
+PANEL_ID2_2_PATH = str(APP_DIR / "data" / "ID2_2.csv")
+TIMESTAMP_CSV_PATH_ID1 = str(APP_DIR / "data" / "time_stamp1.csv")
+TIMESTAMP_CSV_PATH_ID2 = str(APP_DIR / "data" / "time_stamp2.csv")
+
+CATEGORY_LABELS_JP = {
+    "normal": "正常",
+    "cluster": "クラスタ断線",
+    "hotspot": "ホットスポット",
+    "crack": "クラック",
+}
+
+TOP_SUBBAR_HEIGHT = 38
+BOTTOM_SUBBAR_HEIGHT = 40
+
+
+def format_seconds_mmss(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    mins = int(sec // 60)
+    rem = sec - mins * 60
+    return f"{mins:02d}:{rem:05.2f}"
+
+
+# =====================================================================
+# 新規プロジェクト作成ダイアログ
+# =====================================================================
+class NewProjectDialog(QDialog):
+    def __init__(self, default_parent_dir: Path, current_map: str = "電気所1,2", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("新規プロジェクト作成")
+        self.resize(560, 230)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        default_name = f"PV_Project_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self.edit_name = QLineEdit(default_name)
+        form.addRow("プロジェクト名:", self.edit_name)
+
+        self.edit_parent_dir = QLineEdit(str(default_parent_dir))
+        btn_dir = QPushButton("参照...")
+        btn_dir.clicked.connect(self._browse_parent_dir)
+        row_dir = QHBoxLayout()
+        row_dir.addWidget(self.edit_parent_dir)
+        row_dir.addWidget(btn_dir)
+        form.addRow("保存先フォルダ:", row_dir)
+
+        self.edit_video_path = QLineEdit()
+        self.edit_video_path.setPlaceholderText("解析対象の .mp4 ファイルを選択してください")
+        btn_video = QPushButton("動画選択...")
+        btn_video.clicked.connect(self._browse_video)
+        row_video = QHBoxLayout()
+        row_video.addWidget(self.edit_video_path)
+        row_video.addWidget(btn_video)
+        form.addRow("動画ファイル (.mp4):", row_video)
+
+        self.combo_map = QComboBox()
+        self.combo_map.addItems(["電気所1,2", "電気所3,4"])
+        idx = self.combo_map.findText(current_map)
+        if idx >= 0:
+            self.combo_map.setCurrentIndex(idx)
+        form.addRow("対象配置図:", self.combo_map)
+
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("作成して開く")
+        buttons.button(QDialogButtonBox.Cancel).setText("キャンセル")
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_parent_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "プロジェクト保存先フォルダを選択", self.edit_parent_dir.text())
+        if d:
+            self.edit_parent_dir.setText(d)
+
+    def _browse_video(self):
+        f, _ = QFileDialog.getOpenFileName(
+            self, "動画ファイルを開く", "", "動画ファイル (*.mp4 *.avi *.mov);;すべてのファイル (*)"
+        )
+        if f:
+            self.edit_video_path.setText(f)
+
+    def _validate_and_accept(self):
+        if not self.edit_name.text().strip():
+            QMessageBox.warning(self, "入力エラー", "プロジェクト名を入力してください。")
+            return
+        if not self.edit_parent_dir.text().strip():
+            QMessageBox.warning(self, "入力エラー", "保存先フォルダを指定してください。")
+            return
+        vpath = self.edit_video_path.text().strip()
+        if not vpath or not Path(vpath).is_file():
+            QMessageBox.warning(self, "入力エラー", "有効な動画ファイル(.mp4)を選択してください。")
+            return
+        self.accept()
+
+    def get_values(self) -> tuple[Path, str, str, str]:
+        return (
+            Path(self.edit_parent_dir.text().strip()),
+            self.edit_name.text().strip(),
+            self.edit_video_path.text().strip(),
+            self.combo_map.currentText(),
+        )
+
+
+# =====================================================================
+# 配置図ビュー・パネルアイテム
+# =====================================================================
+class SolarPanelView(QGraphicsView):
+    """
+    操作可能なソーラーパネル表示用ビュー（ズーム・ドラッグ移動・回転・Y軸反転保持フィット）
+    """
+
+    def __init__(self, scene, parent=None):
+        super().__init__(scene, parent)
+        self.setDragMode(QGraphicsView.NoDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setMinimumHeight(380)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setStyleSheet("background-color: #f8fafc; border: 1px solid #cbd5e1;")
+        self.is_panning = False
+        self.pan_start_pos = None
+        self.current_rotation = 0
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            item = self.itemAt(event.position().toPoint())
+            if item and isinstance(item, SolarPanelItem):
+                super().mousePressEvent(event)
+            else:
+                self.is_panning = True
+                self.pan_start_pos = event.position().toPoint()
+                self.setCursor(Qt.ClosedHandCursor)
+                event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.is_panning and self.pan_start_pos:
+            current_pos = event.position().toPoint()
+            delta = current_pos - self.pan_start_pos
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            self.pan_start_pos = current_pos
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.is_panning:
+            self.is_panning = False
+            self.pan_start_pos = None
+            self.setCursor(Qt.ArrowCursor)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        angle = event.angleDelta().y()
+        if angle == 0:
+            return
+        zoom_in_factor = 1.15
+        zoom_out_factor = 1.0 / zoom_in_factor
+        zoom_factor = zoom_in_factor if angle > 0 else zoom_out_factor
+        self.scale(zoom_factor, zoom_factor)
+
+    def rotate_view(self, angle: int):
+        self.current_rotation = (self.current_rotation + angle) % 360
+        self.rotate(angle)
+
+    def fit_rect_preserving_orientation(self, rect: QRectF) -> None:
+        if rect.isNull() or rect.width() <= 0 or rect.height() <= 0:
+            return
+        self.resetTransform()
+        self.fitInView(rect, Qt.KeepAspectRatio)
+        self.scale(1, -1)
+        if self.current_rotation:
+            self.rotate(self.current_rotation)
+
+    def align_to_video_frame(
+        self,
+        center_x: float,
+        center_y: float,
+        drone_scene_width: float,
+        target_view_height_px: float,
+        aligned_rotation_deg: int = 90,
+    ) -> None:
+        """
+        右側の配置図を左側の映像と同じ向き（デフォルト90°時計回り回転）に合わせ、
+        映像範囲の縦幅（シーン上の drone_scene_width）が映像ビューアの縦幅と一致する倍率でズームして追従する。
+        """
+        if drone_scene_width <= 0 or target_view_height_px <= 0:
+            return
+        self.current_rotation = aligned_rotation_deg % 360
+        scale_factor = float(target_view_height_px) / float(drone_scene_width)
+        self.resetTransform()
+        self.scale(scale_factor, -scale_factor)
+        if self.current_rotation:
+            self.rotate(self.current_rotation)
+        self.centerOn(center_x, center_y)
+
+
+class PanelSignals(QObject):
+    clicked = Signal(str, str)
+    right_clicked = Signal(str, float, float)
+
+
+class SolarPanelItem(QGraphicsRectItem):
+    """
+    クリック可能なソーラーパネル用の四角形
+    - 左クリック: 異常種別の切り替え
+    - 右クリック: 該当パネルが映る動画・ドローン位置へジャンプ
+    """
+
+    TYPE_BRUSHES = {
+        "normal": QColor(100, 150, 255, 180),   # 青
+        "cluster": QColor(255, 100, 100, 210),  # 赤
+        "hotspot": QColor(80, 220, 100, 210),   # 緑
+        "crack": QColor(255, 225, 60, 220),     # 黄
+    }
+
+    def __init__(self, panel_id: str, x: float, y: float, width: float, height: float):
+        super().__init__()
+        self.signals = PanelSignals()
+
+        self.center_x = float(x)
+        self.center_y = float(y)
+        self.panel_width = float(width)
+        self.panel_height = float(height)
+
+        top_left_x = x - (width / 2.0)
+        top_left_y = y - (height / 2.0)
+        self.setRect(top_left_x, top_left_y, width, height)
+        self.panel_id = panel_id
+        self.panel_type = "normal"
+
+        self.set_panel_type("normal")
+        self.setAcceptHoverEvents(True)
+
+    def set_panel_type(self, raw_type: str) -> str:
+        norm = normalize_panel_category(raw_type)
+        self.panel_type = norm
+        color = self.TYPE_BRUSHES.get(norm, self.TYPE_BRUSHES["normal"])
+        self.setBrush(QBrush(color))
+        if norm == "normal":
+            self.setPen(QPen(QColor(50, 100, 200), 1))
+            self.setZValue(0.5)
+        else:
+            self.setPen(QPen(QColor(180, 20, 20), 1.8))
+            self.setZValue(1.0)
+        self.setToolTip(f"パネルID: {self.panel_id} ({CATEGORY_LABELS_JP.get(norm, norm)})")
+        return norm
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            cycle = ["normal", "cluster", "hotspot", "crack"]
+            next_idx = (cycle.index(self.panel_type) + 1) % len(cycle) if self.panel_type in cycle else 0
+            self.set_panel_type(cycle[next_idx])
+            self.signals.clicked.emit(self.panel_id, self.panel_type)
+            event.accept()
+            return
+
+        if event.button() == Qt.RightButton:
+            self.signals.right_clicked.emit(self.panel_id, self.center_x, self.center_y)
+            event.accept()
+            return
+
+        super().mousePressEvent(event)
+
+
+# =====================================================================
+# メインウィンドウ
+# =====================================================================
+class MainWindow(QMainWindow):
+    LIVE_ANOMALY_COLORS = {
+        "cluster": QColor(239, 68, 68, 110),     # 赤
+        "hotspot": QColor(34, 197, 94, 110),     # 緑
+        "crack": QColor(234, 179, 8, 120),       # 黄
+    }
+    LIVE_ANOMALY_BORDERS = {
+        "cluster": QColor(220, 38, 38, 240),
+        "hotspot": QColor(22, 163, 74, 240),
+        "crack": QColor(202, 138, 4, 240),
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("PV-Anomaly-Detection")
+        self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
+
+        DEFAULT_PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+        DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+        self.init_params()
+        self.create_layout()
+        self.setup_shortcuts()
+        self.set_map(self.combo_panel.currentText())
+
+        container = QWidget()
+        container.setLayout(self.root_layout)
+        self.setCentralWidget(container)
+        self._update_ui_state()
+
+    def init_params(self):
+        self.app_config = load_app_config()
+        self.project_state: ProjectState | None = None
+        self.analysis_data: dict[str, Any] | None = None
+
+        self.timestamp_path = TIMESTAMP_CSV_PATH_ID2
+        self.drone_width = DRONE_WIDTH_ID2
+        self.drone_height = DRONE_HEIGHT_ID2
+
+        self.panel_types: dict[str, str] = {}
+        self.panel_items: dict[str, SolarPanelItem] = {}
+
+        self.simulation_data: list[dict[str, float]] = []
+        self.sim_times: list[float] = []
+        self.sim_by_frame: dict[int, tuple[float, float]] = {}
+
+        # 配置図上の動的オーバーレイアイテム
+        self.live_anomaly_items: list[QGraphicsRectItem] = []
+        self.follow_drone_enabled: bool = False
+        self.sync_video_view_enabled: bool = False
+
+        # 右クリック連続ジャンプ用の状態管理
+        self.last_jumped_panel_id: str | None = None
+        self.jump_candidate_times: list[dict[str, Any]] = []
+        self.jump_candidate_index: int = 0
+
+    def create_layout(self):
+        self.root_layout = QVBoxLayout()
+        self.root_layout.setContentsMargins(8, 8, 8, 8)
+        self.root_layout.setSpacing(6)
+
+        # -------------------------------------------------------------
+        # 1. 最上部プロジェクト・アクションツールバー
+        # -------------------------------------------------------------
+        top_bar = QFrame()
+        top_bar.setFrameShape(QFrame.StyledPanel)
+        top_bar.setStyleSheet("QFrame { background-color: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; }")
+        top_bar_layout = QHBoxLayout(top_bar)
+        top_bar_layout.setContentsMargins(8, 6, 8, 6)
+        top_bar_layout.setSpacing(6)
+
+        self.btn_new_project = QPushButton("新規プロジェクト作成")
+        self.btn_new_project.setStyleSheet("font-weight: bold; padding: 5px 10px;")
+        self.btn_new_project.clicked.connect(self.create_new_project)
+
+        self.btn_open_project = QPushButton("プロジェクトを開く")
+        self.btn_open_project.setStyleSheet("padding: 5px 10px;")
+        self.btn_open_project.clicked.connect(self.open_existing_project)
+
+        self.project_info_edit = QLineEdit()
+        self.project_info_edit.setReadOnly(True)
+        self.project_info_edit.setPlaceholderText("プロジェクト未選択（新規プロジェクト作成、またはプロジェクトを開いてください）")
+        self.project_info_edit.setStyleSheet("background-color: white; padding: 4px 8px;")
+
+        self.btn_run_analysis = QPushButton("解析実行")
+        self.btn_run_analysis.setStyleSheet(
+            "QPushButton { background-color: #2563eb; color: white; font-weight: bold; padding: 5px 14px; border-radius: 3px; }"
+            "QPushButton:disabled { background-color: #94a3b8; }"
+        )
+        self.btn_run_analysis.clicked.connect(self.run_analysis)
+
+        self.btn_settings = QPushButton("詳細設定")
+        self.btn_settings.setStyleSheet("padding: 5px 10px;")
+        self.btn_settings.clicked.connect(self.open_settings_dialog)
+
+        self.btn_export = QPushButton("出力")
+        self.btn_export.setStyleSheet(
+            "QPushButton { background-color: #059669; color: white; font-weight: bold; padding: 5px 14px; border-radius: 3px; }"
+            "QPushButton:disabled { background-color: #94a3b8; }"
+        )
+        self.btn_export.clicked.connect(self.export_results)
+
+        top_bar_layout.addWidget(self.btn_new_project)
+        top_bar_layout.addWidget(self.btn_open_project)
+        top_bar_layout.addWidget(self.project_info_edit, stretch=1)
+        top_bar_layout.addWidget(self.btn_run_analysis)
+        top_bar_layout.addWidget(self.btn_settings)
+        top_bar_layout.addWidget(self.btn_export)
+
+        self.root_layout.addWidget(top_bar)
+
+        # -------------------------------------------------------------
+        # 2. メイン比較エリア（左: 動画フレームビューア / 右: 配置図）
+        #    ※ 上下サブバーの高さを完全一致させ、表示範囲の縦位置を揃える
+        # -------------------------------------------------------------
+        compare_layout = QHBoxLayout()
+        compare_layout.setSpacing(8)
+
+        # === 左ペイン: 動画フレーム編集ビューア ===
+        left_pane = QVBoxLayout()
+        left_pane.setSpacing(4)
+
+        left_sub_top = QFrame()
+        left_sub_top.setFixedHeight(TOP_SUBBAR_HEIGHT)
+        left_sub_top.setStyleSheet("QFrame { background-color: #e2e8f0; border-radius: 3px; }")
+        left_sub_top_layout = QHBoxLayout(left_sub_top)
+        left_sub_top_layout.setContentsMargins(8, 2, 8, 2)
+
+        lbl_video_title = QLabel("動画フレームビューア")
+        lbl_video_title.setStyleSheet("font-weight: bold; color: #1e293b;")
+
+        self.lbl_frame_counter = QLabel("Frame: 0 / 0  |  00:00.00 / 00:00.00")
+        self.lbl_frame_counter.setStyleSheet("font-family: Consolas, monospace; color: #334155;")
+
+        self.chk_show_overlay = QCheckBox("解析枠表示")
+        self.chk_show_overlay.setChecked(True)
+        self.chk_show_overlay.toggled.connect(self._on_toggle_overlay)
+
+        left_sub_top_layout.addWidget(lbl_video_title)
+        left_sub_top_layout.addSpacing(10)
+        left_sub_top_layout.addWidget(self.lbl_frame_counter)
+        left_sub_top_layout.addStretch()
+        left_sub_top_layout.addWidget(self.chk_show_overlay)
+
+        self.frame_player = FrameSequenceWidget(self)
+        self.frame_player.frame_changed.connect(self.on_video_frame_changed)
+        self.frame_player.playback_state_changed.connect(self.on_playback_state_changed)
+
+        left_sub_bottom = QFrame()
+        left_sub_bottom.setFixedHeight(BOTTOM_SUBBAR_HEIGHT)
+        left_sub_bottom.setStyleSheet("QFrame { background-color: #e2e8f0; border-radius: 3px; }")
+        left_sub_bottom_layout = QHBoxLayout(left_sub_bottom)
+        left_sub_bottom_layout.setContentsMargins(6, 2, 6, 2)
+        left_sub_bottom_layout.setSpacing(4)
+
+        self.btn_prev_frame = QPushButton("|<")
+        self.btn_prev_frame.setFixedWidth(34)
+        self.btn_prev_frame.setToolTip("1フレーム戻る (←キー)")
+        self.btn_prev_frame.clicked.connect(lambda: self.frame_player.step_backward(1))
+
+        self.btn_play_pause = QPushButton("再生")
+        self.btn_play_pause.setFixedWidth(68)
+        self.btn_play_pause.setToolTip("再生 / 一時停止 (Spaceキー)")
+        self.btn_play_pause.clicked.connect(self.frame_player.toggle_play_pause)
+
+        self.btn_next_frame = QPushButton(">|")
+        self.btn_next_frame.setFixedWidth(34)
+        self.btn_next_frame.setToolTip("1フレーム進む (→キー)")
+        self.btn_next_frame.clicked.connect(lambda: self.frame_player.step_forward(1))
+
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 0)
+        self.slider.sliderMoved.connect(self._on_slider_moved)
+
+        self.combo_speed = QComboBox()
+        speeds = [f"{i * 0.25:.2f}x" for i in range(1, 13)]
+        self.combo_speed.addItems(speeds)
+        self.combo_speed.setCurrentText("1.00x")
+        self.combo_speed.currentTextChanged.connect(self.change_playback_speed)
+
+        left_sub_bottom_layout.addWidget(self.btn_prev_frame)
+        left_sub_bottom_layout.addWidget(self.btn_play_pause)
+        left_sub_bottom_layout.addWidget(self.btn_next_frame)
+        left_sub_bottom_layout.addWidget(self.slider, stretch=1)
+        left_sub_bottom_layout.addWidget(self.combo_speed)
+
+        left_pane.addWidget(left_sub_top)
+        left_pane.addWidget(self.frame_player, stretch=1)
+        left_pane.addWidget(left_sub_bottom)
+
+        # === 右ペイン: パネル配置図ビューア ===
+        right_pane = QVBoxLayout()
+        right_pane.setSpacing(4)
+
+        right_sub_top = QFrame()
+        right_sub_top.setFixedHeight(TOP_SUBBAR_HEIGHT)
+        right_sub_top.setStyleSheet("QFrame { background-color: #e2e8f0; border-radius: 3px; }")
+        right_sub_top_layout = QHBoxLayout(right_sub_top)
+        right_sub_top_layout.setContentsMargins(8, 2, 8, 2)
+        right_sub_top_layout.setSpacing(6)
+
+        lbl_map_title = QLabel("配置図:")
+        lbl_map_title.setStyleSheet("font-weight: bold; color: #1e293b;")
+
+        self.combo_panel = QComboBox()
+        self.combo_panel.addItems(["電気所1,2", "電気所3,4"])
+        self.combo_panel.currentTextChanged.connect(self.change_params_map)
+
+        self.btn_follow_drone = QPushButton("映像範囲追従: OFF")
+        self.btn_follow_drone.setCheckable(True)
+        self.btn_follow_drone.setChecked(False)
+        self.btn_follow_drone.toggled.connect(self._on_toggle_follow_drone)
+        self._update_follow_button_style(False)
+
+        self.btn_sync_video_view = QPushButton("映像同期ズーム: OFF")
+        self.btn_sync_video_view.setToolTip("映像と同じ向き・同じ縦幅サイズまでズームして配置図を追従させます")
+        self.btn_sync_video_view.setCheckable(True)
+        self.btn_sync_video_view.setChecked(False)
+        self.btn_sync_video_view.toggled.connect(self._on_toggle_sync_video_view)
+        self._update_sync_video_button_style(False)
+
+        self.btn_fit_map = QPushButton("全体表示")
+        self.btn_fit_map.clicked.connect(self.fit_entire_map)
+
+        self.btn_rotate = QPushButton("90°回転")
+        self.btn_rotate.clicked.connect(self.rotate_map)
+
+        right_sub_top_layout.addWidget(lbl_map_title)
+        right_sub_top_layout.addWidget(self.combo_panel)
+        right_sub_top_layout.addStretch()
+        right_sub_top_layout.addWidget(self.btn_follow_drone)
+        right_sub_top_layout.addWidget(self.btn_sync_video_view)
+        right_sub_top_layout.addWidget(self.btn_fit_map)
+        right_sub_top_layout.addWidget(self.btn_rotate)
+
+        self.scene = QGraphicsScene()
+        self.view = SolarPanelView(self.scene)
+        self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+
+        right_sub_bottom = QFrame()
+        right_sub_bottom.setFixedHeight(BOTTOM_SUBBAR_HEIGHT)
+        right_sub_bottom.setStyleSheet("QFrame { background-color: #e2e8f0; border-radius: 3px; }")
+        right_sub_bottom_layout = QHBoxLayout(right_sub_bottom)
+        right_sub_bottom_layout.setContentsMargins(8, 2, 8, 2)
+        right_sub_bottom_layout.setSpacing(8)
+
+        legend_lbl = QLabel(
+            '<span style="color:#3b82f6;">■</span>正常 '
+            '<span style="color:#ef4444;">■</span>クラスタ断線 '
+            '<span style="color:#22c55e;">■</span>ホットスポット '
+            '<span style="color:#eab308;">■</span>クラック '
+            '<span style="color:#dc2626;">□</span>映像範囲'
+        )
+        legend_lbl.setStyleSheet("font-size: 11px; color: #1e293b;")
+
+        self.btn_auto_map = QPushButton("異常自動反映")
+        self.btn_auto_map.setToolTip("解析結果の異常位置から最寄りの配置図パネルを異常へ自動更新します")
+        self.btn_auto_map.clicked.connect(self.apply_detected_anomalies_to_map)
+
+        self.btn_load_csv = QPushButton("CSV読込")
+        self.btn_load_csv.clicked.connect(self.load_panel_info_csv)
+
+        right_sub_bottom_layout.addWidget(legend_lbl)
+        right_sub_bottom_layout.addStretch()
+        right_sub_bottom_layout.addWidget(self.btn_auto_map)
+        right_sub_bottom_layout.addWidget(self.btn_load_csv)
+
+        right_pane.addWidget(right_sub_top)
+        right_pane.addWidget(self.view, stretch=1)
+        right_pane.addWidget(right_sub_bottom)
+
+        compare_layout.addLayout(left_pane, stretch=1)
+        compare_layout.addLayout(right_pane, stretch=1)
+        self.root_layout.addLayout(compare_layout, stretch=3)
+
+        # -------------------------------------------------------------
+        # 3. 下部情報ドック（空いた縦スペースを活用: 左=進行状況＆ログ / 右=異常パネル一覧）
+        # -------------------------------------------------------------
+        bottom_splitter = QSplitter(Qt.Horizontal)
+        bottom_splitter.setMinimumHeight(165)
+        bottom_splitter.setMaximumHeight(230)
+
+        # 下部左: プログレスバー & 実行ログ
+        log_container = QFrame()
+        log_container.setFrameShape(QFrame.StyledPanel)
+        log_layout = QVBoxLayout(log_container)
+        log_layout.setContentsMargins(6, 6, 6, 6)
+        log_layout.setSpacing(4)
+
+        prog_row = QHBoxLayout()
+        self.lbl_progress_stage = QLabel("待機中")
+        self.lbl_progress_stage.setStyleSheet("font-weight: bold; color: #334155;")
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(16)
+        prog_row.addWidget(self.lbl_progress_stage)
+        prog_row.addWidget(self.progress_bar, stretch=1)
+
+        self.log_area = QTextEdit()
+        self.log_area.setReadOnly(True)
+        self.log_area.setStyleSheet("font-size: 12px;")
+
+        log_layout.addLayout(prog_row)
+        log_layout.addWidget(self.log_area, stretch=1)
+
+        # 下部右: 異常サマリー & 異常パネル一覧テーブル（クリックで該当フレーム＆パネルへジャンプ）
+        summary_container = QFrame()
+        summary_container.setFrameShape(QFrame.StyledPanel)
+        summary_layout = QVBoxLayout(summary_container)
+        summary_layout.setContentsMargins(6, 6, 6, 6)
+        summary_layout.setSpacing(4)
+
+        summary_header = QHBoxLayout()
+        lbl_anom_title = QLabel("異常パネル一覧（行クリックで該当箇所へジャンプ）")
+        lbl_anom_title.setStyleSheet("font-weight: bold; color: #1e293b;")
+        self.lbl_summary_counts = QLabel("正常: 0 | クラスタ断線: 0 | ホットスポット: 0 | クラック: 0")
+        self.lbl_summary_counts.setStyleSheet("font-weight: bold; color: #0f172a;")
+        summary_header.addWidget(lbl_anom_title)
+        summary_header.addStretch()
+        summary_header.addWidget(self.lbl_summary_counts)
+
+        self.anomaly_table = QTableWidget(0, 5)
+        self.anomaly_table.setHorizontalHeaderLabels(["パネルID", "異常種別", "配置図座標", "対応トラックID", "検出フレーム"])
+        self.anomaly_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.anomaly_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.anomaly_table.verticalHeader().setVisible(False)
+        self.anomaly_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.anomaly_table.cellClicked.connect(self._on_anomaly_table_clicked)
+
+        summary_layout.addLayout(summary_header)
+        summary_layout.addWidget(self.anomaly_table, stretch=1)
+
+        bottom_splitter.addWidget(log_container)
+        bottom_splitter.addWidget(summary_container)
+        bottom_splitter.setStretchFactor(0, 1)
+        bottom_splitter.setStretchFactor(1, 1)
+
+        self.root_layout.addWidget(bottom_splitter, stretch=1)
+
+    def setup_shortcuts(self):
+        QShortcut(QKeySequence(Qt.Key_Left), self, activated=lambda: self.frame_player.step_backward(1))
+        QShortcut(QKeySequence(Qt.Key_Right), self, activated=lambda: self.frame_player.step_forward(1))
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.frame_player.toggle_play_pause)
+
+    # -----------------------------------------------------------------
+    # プロジェクト管理（新規作成 / 既存プロジェクトを開く）
+    # -----------------------------------------------------------------
+    def create_new_project(self):
+        dlg = NewProjectDialog(DEFAULT_PROJECTS_DIR, self.combo_panel.currentText(), self)
+        if not dlg.exec():
+            return
+
+        parent_dir, proj_name, video_path, map_sel = dlg.get_values()
+        try:
+            state = ProjectManager.create_new_project(
+                parent_dir=parent_dir,
+                project_name=proj_name,
+                video_path=video_path,
+                map_selection=map_sel,
+            )
+            self.project_state = state
+            self.analysis_data = None
+
+            # 配置図を切り替え
+            self.combo_panel.blockSignals(True)
+            self.combo_panel.setCurrentText(map_sel)
+            self.combo_panel.blockSignals(False)
+            self.change_params_map(save_meta=False)
+
+            # 動画をフレームシーケンスとして読み込み
+            vmeta = self.frame_player.load_video(state.video_path)
+            state.video_meta = vmeta
+            self.frame_player.set_analysis_data(None, self.app_config)
+
+            self.slider.setRange(0, max(0, vmeta["total_frames"] - 1))
+            self.slider.setValue(0)
+            self._update_frame_counter_label(0, 0.0)
+
+            ProjectManager.save_panel_states(state, self.panel_types)
+            ProjectManager.save_project_meta(state)
+
+            self.add_log(f"新規プロジェクトを作成しました: {state.project_dir}")
+            self.add_log(
+                f"動画読込完了: {Path(state.video_path).name} "
+                f"({vmeta['width']}x{vmeta['height']}, {vmeta['fps']:.2f}fps, 全{vmeta['total_frames']}フレーム)"
+            )
+            self._update_ui_state()
+
+            # ドローン位置推定を自動実行してプロジェクトフォルダへ保存
+            self._run_location_estimation_async()
+        except Exception as e:
+            QMessageBox.critical(self, "プロジェクト作成エラー", str(e))
+            self.add_log(f"プロジェクト作成エラー: {e}")
+
+    def open_existing_project(self):
+        start_dir = str(DEFAULT_PROJECTS_DIR if DEFAULT_PROJECTS_DIR.exists() else BASE_DIR)
+        selected_dir = QFileDialog.getExistingDirectory(self, "プロジェクトフォルダを選択", start_dir)
+        if not selected_dir:
+            return
+
+        try:
+            state, saved_panel_types, loaded_analysis = ProjectManager.load_project(Path(selected_dir))
+
+            # 動画パスの存在確認（移動されていた場合は再指定可能にする）
+            if not state.video_path or not Path(state.video_path).is_file():
+                reply = QMessageBox.question(
+                    self,
+                    "動画ファイルが見つかりません",
+                    f"記録されている動画ファイルが見つかりません:\n{state.video_path}\n\n動画ファイルを再選択しますか？",
+                )
+                if reply == QMessageBox.Yes:
+                    new_vpath, _ = QFileDialog.getOpenFileName(
+                        self, "動画ファイルを選択", str(state.project_dir), "動画ファイル (*.mp4 *.avi *.mov);;すべてのファイル (*)"
+                    )
+                    if not new_vpath:
+                        return
+                    state.video_path = str(Path(new_vpath).resolve())
+                    ProjectManager.save_project_meta(state)
+                else:
+                    return
+
+            self.project_state = state
+            self.analysis_data = loaded_analysis
+
+            # 配置図を復元
+            self.combo_panel.blockSignals(True)
+            self.combo_panel.setCurrentText(state.map_selection)
+            self.combo_panel.blockSignals(False)
+            self.change_params_map(save_meta=False)
+
+            # 保存済みパネル状態（異常判定・手動編集結果）を配置図へ反映
+            for pid, ptype in saved_panel_types.items():
+                if pid in self.panel_items:
+                    norm = self.panel_items[pid].set_panel_type(ptype)
+                    self.panel_types[pid] = norm
+
+            # 動画をフレームシーケンスとしてロード
+            vmeta = self.frame_player.load_video(state.video_path)
+            state.video_meta = vmeta
+            self.frame_player.set_analysis_data(self.analysis_data, self.app_config)
+
+            self.slider.setRange(0, max(0, vmeta["total_frames"] - 1))
+            self.slider.setValue(0)
+            self._update_frame_counter_label(0, 0.0)
+            self._refresh_anomaly_summary_and_table()
+            self._update_ui_state()
+
+            self.add_log(f"プロジェクトを開きました: {state.project_name} ({state.project_dir})")
+            if self.analysis_data is not None:
+                summ = self.analysis_data.get("summary", {})
+                self.add_log(
+                    f"保存済み解析データを復元しました（追跡パネル: {summ.get('total_tracked_panels', 0)}, "
+                    f"確定異常: {summ.get('total_confirmed_anomalies', 0)}）"
+                )
+
+            if state.drone_loc_path.is_file():
+                self.load_simulation_data(state.drone_loc_path)
+                self.on_video_frame_changed(0, 0.0)
+            else:
+                self._run_location_estimation_async()
+
+        except Exception as e:
+            QMessageBox.critical(self, "プロジェクト読込エラー", str(e))
+            self.add_log(f"プロジェクト読込エラー: {e}")
+
+    def _run_location_estimation_async(self):
+        if self.project_state is None:
+            return
+        self._set_controls_enabled(False)
+        self.lbl_progress_stage.setText("位置推定中...")
+        self.progress_bar.setRange(0, 0)
+
+        self.loc_worker = LocationProcessWorker(
+            input_path=self.project_state.video_path,
+            timestamp_csv_path=self.timestamp_path,
+            simulation_csv_path=str(self.project_state.drone_loc_path),
+        )
+        self.loc_worker.info_signal.connect(self.add_log)
+        self.loc_worker.finished_signal.connect(self._on_location_finished)
+        self.loc_worker.error_signal.connect(self._on_worker_error)
+        self.loc_worker.start()
+
+    def _on_location_finished(self, csv_path: str):
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.lbl_progress_stage.setText("待機中")
+        self._set_controls_enabled(True)
+
+        if self.project_state is not None:
+            ProjectManager.save_project_meta(self.project_state)
+        self.load_simulation_data(Path(csv_path))
+        self.on_video_frame_changed(self.frame_player.current_frame_idx, 0.0)
+
+    # -----------------------------------------------------------------
+    # 解析実行（動画書き出しではなく解析JSONをプロジェクトフォルダへ保存）
+    # -----------------------------------------------------------------
+    def run_analysis(self):
+        if self.project_state is None:
+            QMessageBox.information(self, "プロジェクト未選択", "先に「新規プロジェクト作成」または「プロジェクトを開く」を実行してください。")
+            return
+
+        self.frame_player.pause()
+        self._set_controls_enabled(False)
+        self.lbl_progress_stage.setText("解析準備中...")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+
+        self.analysis_worker = AnalysisProcessWorker(
+            input_path=self.project_state.video_path,
+            analysis_json_path=str(self.project_state.analysis_json_path),
+            timestamp_csv_path=self.timestamp_path,
+            simulation_csv_path=str(self.project_state.drone_loc_path),
+            config=self.app_config,
+        )
+        self.analysis_worker.info_signal.connect(self.add_log)
+        self.analysis_worker.progress_signal.connect(self._on_worker_progress)
+        self.analysis_worker.finished_signal.connect(self._on_analysis_finished)
+        self.analysis_worker.error_signal.connect(self._on_worker_error)
+        self.analysis_worker.start()
+
+    def _on_analysis_finished(self, analysis_data: dict[str, Any], elapsed_time: float):
+        self.analysis_data = analysis_data
+        self.progress_bar.setValue(100)
+        self.lbl_progress_stage.setText("解析完了")
+
+        minutes, _ = divmod(elapsed_time, 60)
+        if minutes < 1:
+            self.add_log(f"解析が完了しました（処理時間: {elapsed_time:.1f}秒）。解析情報はプロジェクトフォルダに保存されました。")
+        else:
+            self.add_log(
+                f"解析が完了しました（処理時間: {minutes:.0f}分{elapsed_time % 60:.0f}秒）。解析情報はプロジェクトフォルダに保存されました。"
+            )
+
+        if self.project_state is not None:
+            self.load_simulation_data(self.project_state.drone_loc_path)
+
+        # アプリ上のフレームビューアへ解析結果を即時適用
+        self.frame_player.set_analysis_data(self.analysis_data, self.app_config)
+
+        # 動画上の位置と位置推定矩形から最寄りパネルを自動異常判定
+        self.apply_detected_anomalies_to_map()
+
+        # 現在のフレームの配置図オーバーレイを更新
+        self.on_video_frame_changed(
+            self.frame_player.current_frame_idx,
+            self.frame_player.current_frame_idx / max(self.frame_player.fps, 1e-6),
+        )
+
+        self._set_controls_enabled(True)
+        self._update_ui_state()
+
+    # -----------------------------------------------------------------
+    # 出力ボタン（プロジェクトフォルダとは別に日時フォルダを作成しCSV・PDF・動画を保存）
+    # -----------------------------------------------------------------
+    def export_results(self):
+        if self.project_state is None:
+            QMessageBox.information(self, "プロジェクト未選択", "出力するプロジェクトを先に開いてください。")
+            return
+
+        self.frame_player.pause()
+        export_dir = ProjectManager.create_timestamped_export_dir(
+            output_base_dir=DEFAULT_OUTPUT_DIR,
+            state=self.project_state,
+        )
+        self.add_log(f"出力フォルダを作成しました: {export_dir}")
+
+        csv_out = export_dir / "panel_result.csv"
+        pdf_out = export_dir / "panel_result.pdf"
+        mp4_out = export_dir / "annotated_video.mp4"
+
+        # 1. CSV出力
+        self._write_panel_csv(csv_out)
+
+        # 2. PDF出力（配置図シーンをレンダリング）
+        self._write_scene_pdf(pdf_out)
+
+        # 3. 動画出力（保存済み解析結果から枠付きMP4を書き出し）
+        self._set_controls_enabled(False)
+        self.lbl_progress_stage.setText("動画出力中...")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+
+        self.export_worker = ExportVideoWorker(
+            input_path=self.project_state.video_path,
+            output_video_path=str(mp4_out),
+            analysis_data=self.analysis_data,
+            config=self.app_config,
+        )
+        self.export_worker.info_signal.connect(self.add_log)
+        self.export_worker.progress_signal.connect(self._on_worker_progress)
+        self.export_worker.finished_signal.connect(
+            lambda out_mp4, sec: self._on_export_finished(export_dir, csv_out, pdf_out, Path(out_mp4), sec)
+        )
+        self.export_worker.error_signal.connect(self._on_worker_error)
+        self.export_worker.start()
+
+    def _on_export_finished(self, export_dir: Path, csv_out: Path, pdf_out: Path, mp4_out: Path, elapsed_sec: float):
+        self.progress_bar.setValue(100)
+        self.lbl_progress_stage.setText("出力完了")
+        self._set_controls_enabled(True)
+        self.add_log(f"すべての出力が完了しました（動画書き出し: {elapsed_sec:.1f}秒）")
+        self.add_log(f"  フォルダ: {export_dir}")
+        self.add_log(f"  - CSV : {csv_out.name}")
+        self.add_log(f"  - PDF : {pdf_out.name}")
+        self.add_log(f"  - 動画: {mp4_out.name}")
+        QMessageBox.information(
+            self,
+            "出力完了",
+            f"以下のフォルダに CSV・PDF・動画を出力しました:{export_dir}",
+        )
+
+    def _write_panel_csv(self, csv_path: Path) -> None:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(csv_path, mode="w", newline="", encoding="utf-8") as csvfile:
+            writer = csv.DictWriter(csvfile, fieldnames=["Final_ID", "Type"])
+            writer.writeheader()
+            for panel_id, panel_type in self.panel_types.items():
+                writer.writerow({"Final_ID": panel_id, "Type": normalize_panel_category(panel_type)})
+
+    def _write_scene_pdf(self, pdf_path: Path) -> None:
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        # 一時的にドローン枠やライブハイライトを隠してクリーンな配置図PDFを描画
+        prev_drone_vis = self.drone_marker.isVisible() if hasattr(self, "drone_marker") else False
+        prev_sel_vis = self.selected_panel_marker.isVisible() if hasattr(self, "selected_panel_marker") else False
+        if hasattr(self, "drone_marker"):
+            self.drone_marker.setVisible(False)
+        if hasattr(self, "selected_panel_marker"):
+            self.selected_panel_marker.setVisible(False)
+        for item in self.live_anomaly_items:
+            item.setVisible(False)
+
+        try:
+            rect = self.scene.itemsBoundingRect()
+            rect.adjust(-20, -20, 20, 20)
+            writer = QPdfWriter(str(pdf_path))
+            writer.setPageSize(QPageSize(QPageSize.A4))
+            writer.setResolution(300)
+
+            painter = QPainter(writer)
+            target_rect = QRectF(0, 0, writer.width(), writer.height())
+            painter.fillRect(target_rect, Qt.white)
+            self.scene.render(painter, target=target_rect, source=rect)
+            painter.end()
+        finally:
+            if hasattr(self, "drone_marker"):
+                self.drone_marker.setVisible(prev_drone_vis)
+            if hasattr(self, "selected_panel_marker"):
+                self.selected_panel_marker.setVisible(prev_sel_vis)
+            for item in self.live_anomaly_items:
+                item.setVisible(True)
+
+    # -----------------------------------------------------------------
+    # 動画フレーム同期・配置図追従・リアルタイム異常範囲表示・自動マッピング
+    # -----------------------------------------------------------------
+    def _on_slider_moved(self, value: int):
+        self.frame_player.pause()
+        self.frame_player.seek_frame(value, emit_signal=True)
+
+    def _on_toggle_overlay(self, checked: bool):
+        self.frame_player.set_show_overlays(checked)
+
+    def change_playback_speed(self, text: str):
+        speed = float(text.replace("x", ""))
+        self.frame_player.set_playback_speed(speed)
+
+    def on_playback_state_changed(self, is_playing: bool):
+        self.btn_play_pause.setText("一時停止" if is_playing else "再生")
+
+    def _update_frame_counter_label(self, frame_idx: int, time_s: float):
+        total_f = self.frame_player.total_frames
+        total_s = total_f / max(self.frame_player.fps, 1e-6) if total_f > 0 else 0.0
+        self.lbl_frame_counter.setText(
+            f"Frame: {frame_idx} / {max(0, total_f - 1)}  |  "
+            f"{format_seconds_mmss(time_s)} / {format_seconds_mmss(total_s)}"
+        )
+
+    def on_video_frame_changed(self, frame_idx: int, time_s: float):
+        self.slider.blockSignals(True)
+        self.slider.setValue(frame_idx)
+        self.slider.blockSignals(False)
+        self._update_frame_counter_label(frame_idx, time_s)
+
+        drone_xy = self._get_drone_position_for_frame(frame_idx, time_s)
+        if drone_xy is None:
+            return
+
+        dx, dy = drone_xy
+        if hasattr(self, "drone_marker"):
+            self.drone_marker.setVisible(True)
+            self.drone_marker.setPos(dx, dy)
+
+        # 右側の配置図上に「今このフレームで異常が出ている範囲」を色分け描画
+        self._update_live_anomaly_regions_on_map(frame_idx, dx, dy)
+
+        # 配置図の追従・映像同期モードに応じたカメラ制御
+        if self.sync_video_view_enabled:
+            self._apply_video_synced_view(dx, dy)
+        elif self.follow_drone_enabled:
+            self.view.centerOn(dx, dy)
+
+        self.scene.update()
+
+    def _get_drone_position_for_frame(self, frame_idx: int, time_s: float) -> tuple[float, float] | None:
+        if frame_idx in self.sim_by_frame:
+            return self.sim_by_frame[frame_idx]
+        if not self.simulation_data or not self.sim_times:
+            return None
+
+        idx = bisect.bisect_left(self.sim_times, time_s)
+        if idx == 0:
+            pt = self.simulation_data[0]
+        elif idx >= len(self.sim_times):
+            pt = self.simulation_data[-1]
+        else:
+            before_time = self.sim_times[idx - 1]
+            after_time = self.sim_times[idx]
+            pt = self.simulation_data[idx - 1] if (time_s - before_time < after_time - time_s) else self.simulation_data[idx]
+        return float(pt["x"]), float(pt["y"])
+
+    def _clear_live_anomaly_items(self):
+        for item in self.live_anomaly_items:
+            if item.scene() is self.scene:
+                self.scene.removeItem(item)
+        self.live_anomaly_items.clear()
+
+    def _update_live_anomaly_regions_on_map(self, frame_idx: int, drone_x: float, drone_y: float):
+        self._clear_live_anomaly_items()
+        if self.analysis_data is None:
+            return
+
+        anomaly_labels = {
+            normalize_cls_label(lbl)
+            for lbl in self.app_config.get("voting", {}).get(
+                "anomaly_labels", ["cluster_disconnection", "hotspot", "crack"]
+            )
+        }
+        regions = get_live_frame_anomalies(
+            frame_idx=frame_idx,
+            analysis_data=self.analysis_data,
+            anomaly_labels=anomaly_labels,
+            drone_x=drone_x,
+            drone_y=drone_y,
+            drone_width=self.drone_width,
+            drone_height=self.drone_height,
+        )
+
+        for reg in regions:
+            cat = reg["category"]
+            wx, wy = reg["world_x"], reg["world_y"]
+            # 視認しやすいよう最小表示サイズを確保しつつ配置図上に異常検出範囲を描画
+            ww = max(reg["world_w"], self.drone_width * 0.06)
+            wh = max(reg["world_h"], self.drone_height * 0.06)
+
+            rect_item = QGraphicsRectItem(wx - ww / 2.0, wy - wh / 2.0, ww, wh)
+            fill_color = self.LIVE_ANOMALY_COLORS.get(cat, QColor(239, 68, 68, 110))
+            border_color = self.LIVE_ANOMALY_BORDERS.get(cat, QColor(220, 38, 38, 240))
+            rect_item.setBrush(QBrush(fill_color))
+            rect_item.setPen(QPen(border_color, 2.5))
+            rect_item.setZValue(2.5)
+            rect_item.setToolTip(
+                f"現在検知中の異常: ID:{reg['track_id']} ({CATEGORY_LABELS_JP.get(cat, cat)})"
+            )
+            self.scene.addItem(rect_item)
+            self.live_anomaly_items.append(rect_item)
+
+    def apply_detected_anomalies_to_map(self):
+        """
+        動画上の異常検出位置と位置推定矩形内の位置から、最も近い配置図上のパネルを異常へ自動変更する
+        """
+        if self.analysis_data is None:
+            self.add_log("解析データがないため、配置図への自動反映をスキップしました。")
+            return
+        if not self.simulation_data:
+            self.add_log("ドローン位置推定データがないため、配置図への自動反映をスキップしました。")
+            return
+
+        anomaly_labels = {
+            normalize_cls_label(lbl)
+            for lbl in self.app_config.get("voting", {}).get(
+                "anomaly_labels", ["cluster_disconnection", "hotspot", "crack"]
+            )
+        }
+
+        mappings = map_anomalies_to_nearest_panels(
+            analysis_data=self.analysis_data,
+            sim_by_frame=self.sim_by_frame,
+            sim_times=self.sim_times,
+            sim_data=self.simulation_data,
+            drone_width=self.drone_width,
+            drone_height=self.drone_height,
+            panel_items=self.panel_items,
+            anomaly_labels=anomaly_labels,
+        )
+
+        # いったん全パネルを normal にリセットしてから最新解析結果を反映
+        for pid, item in self.panel_items.items():
+            item.set_panel_type("normal")
+            self.panel_types[pid] = "normal"
+
+        for m in mappings:
+            pid = m["panel_id"]
+            cat = m["category"]
+            if pid in self.panel_items:
+                norm = self.panel_items[pid].set_panel_type(cat)
+                self.panel_types[pid] = norm
+
+        if self.project_state is not None:
+            self.project_state.anomaly_mappings = mappings
+            ProjectManager.save_panel_states(self.project_state, self.panel_types)
+            ProjectManager.save_project_meta(self.project_state)
+
+        self._refresh_anomaly_summary_and_table()
+        self.scene.update()
+        self.add_log(f"配置図への異常自動反映完了: {len(mappings)}件の異常トラックを最寄りパネルへ割り当てました。")
+
+    # -----------------------------------------------------------------
+    # 異常パネル一覧テーブル・サマリー更新・クリックジャンプ
+    # -----------------------------------------------------------------
+    def _refresh_anomaly_summary_and_table(self):
+        counts = {"normal": 0, "cluster": 0, "hotspot": 0, "crack": 0}
+        for ptype in self.panel_types.values():
+            norm = normalize_panel_category(ptype)
+            counts[norm] = counts.get(norm, 0) + 1
+
+        self.lbl_summary_counts.setText(
+            f"正常: {counts['normal']} | クラスタ断線: {counts['cluster']} | "
+            f"ホットスポット: {counts['hotspot']} | クラック: {counts['crack']}"
+        )
+
+        # マッピング情報があればトラックIDと検出フレームも併記
+        mapping_by_panel: dict[str, dict[str, Any]] = {}
+        if self.project_state and self.project_state.anomaly_mappings:
+            for m in self.project_state.anomaly_mappings:
+                pid = str(m.get("panel_id", ""))
+                if pid and pid not in mapping_by_panel:
+                    mapping_by_panel[pid] = m
+
+        abnormal_panels = [
+            (pid, normalize_panel_category(ptype))
+            for pid, ptype in self.panel_types.items()
+            if normalize_panel_category(ptype) != "normal"
+        ]
+        abnormal_panels.sort(key=lambda x: x[0])
+
+        self.anomaly_table.setRowCount(len(abnormal_panels))
+        for row_idx, (pid, cat) in enumerate(abnormal_panels):
+            item_obj = self.panel_items.get(pid)
+            coord_str = f"({item_obj.center_x:.1f}, {item_obj.center_y:.1f})" if item_obj else "-"
+            m_info = mapping_by_panel.get(pid)
+            tid_str = f"ID:{m_info['track_id']}" if m_info else "手動/CSV"
+            frame_str = str(m_info["best_frame"]) if m_info and "best_frame" in m_info else "-"
+
+            self.anomaly_table.setItem(row_idx, 0, QTableWidgetItem(pid))
+            self.anomaly_table.setItem(row_idx, 1, QTableWidgetItem(CATEGORY_LABELS_JP.get(cat, cat)))
+            self.anomaly_table.setItem(row_idx, 2, QTableWidgetItem(coord_str))
+            self.anomaly_table.setItem(row_idx, 3, QTableWidgetItem(tid_str))
+            self.anomaly_table.setItem(row_idx, 4, QTableWidgetItem(frame_str))
+
+    def _on_anomaly_table_clicked(self, row: int, _col: int):
+        pid_item = self.anomaly_table.item(row, 0)
+        if not pid_item:
+            return
+        pid = pid_item.text()
+        panel_item = self.panel_items.get(pid)
+        if panel_item:
+            self.handle_panel_right_clicked_event(pid, panel_item.center_x, panel_item.center_y)
+
+    # -----------------------------------------------------------------
+    # 配置図操作（映像範囲追従ON/OFF・全体表示・回転・CSV読込・パネルクリック）
+    # -----------------------------------------------------------------
+    def _apply_video_synced_view(self, center_x: float, center_y: float) -> None:
+        target_h = self.frame_player.get_displayed_video_height()
+        if target_h <= 0:
+            target_h = float(self.view.viewport().height())
+        self.view.align_to_video_frame(
+            center_x=center_x,
+            center_y=center_y,
+            drone_scene_width=self.drone_width,
+            target_view_height_px=target_h,
+            aligned_rotation_deg=90,
+        )
+
+    def _on_toggle_follow_drone(self, checked: bool):
+        self.follow_drone_enabled = bool(checked)
+        self._update_follow_button_style(self.follow_drone_enabled)
+        if self.follow_drone_enabled:
+            if self.sync_video_view_enabled:
+                self.btn_sync_video_view.blockSignals(True)
+                self.btn_sync_video_view.setChecked(False)
+                self.btn_sync_video_view.blockSignals(False)
+                self.sync_video_view_enabled = False
+                self._update_sync_video_button_style(False)
+            if hasattr(self, "drone_marker") and self.drone_marker.isVisible():
+                pos = self.drone_marker.pos()
+                focus_rect = QRectF(
+                    pos.x() - self.drone_width * 0.85,
+                    pos.y() - self.drone_height * 0.85,
+                    self.drone_width * 1.7,
+                    self.drone_height * 1.7,
+                )
+                self.view.fit_rect_preserving_orientation(focus_rect)
+                self.view.centerOn(pos.x(), pos.y())
+            self.add_log("配置図の映像範囲追従を ON にしました。")
+        else:
+            self.add_log("配置図の映像範囲追従を OFF にしました。")
+
+    def _on_toggle_sync_video_view(self, checked: bool):
+        self.sync_video_view_enabled = bool(checked)
+        self._update_sync_video_button_style(self.sync_video_view_enabled)
+        if self.sync_video_view_enabled:
+            if self.follow_drone_enabled:
+                self.btn_follow_drone.blockSignals(True)
+                self.btn_follow_drone.setChecked(False)
+                self.btn_follow_drone.blockSignals(False)
+                self.follow_drone_enabled = False
+                self._update_follow_button_style(False)
+            if hasattr(self, "drone_marker") and self.drone_marker.isVisible():
+                pos = self.drone_marker.pos()
+                self._apply_video_synced_view(pos.x(), pos.y())
+            else:
+                self.view.current_rotation = 90
+                rect = self.scene.itemsBoundingRect()
+                rect.adjust(-20, -20, 20, 20)
+                self.view.fit_rect_preserving_orientation(rect)
+            self.add_log("配置図の映像同期ズーム（向き・縦幅一致追従）を ON にしました。")
+        else:
+            self.add_log("配置図の映像同期ズームを OFF にしました。")
+
+    def _update_follow_button_style(self, enabled: bool):
+        if enabled:
+            self.btn_follow_drone.setText("映像範囲追従: ON")
+            self.btn_follow_drone.setStyleSheet(
+                "QPushButton { background-color: #0284c7; color: white; font-weight: bold; padding: 3px 8px; border-radius: 3px; }"
+            )
+        else:
+            self.btn_follow_drone.setText("映像範囲追従: OFF")
+            self.btn_follow_drone.setStyleSheet("padding: 3px 8px;")
+
+    def _update_sync_video_button_style(self, enabled: bool):
+        if enabled:
+            self.btn_sync_video_view.setText("映像同期ズーム: ON")
+            self.btn_sync_video_view.setStyleSheet(
+                "QPushButton { background-color: #7c3aed; color: white; font-weight: bold; padding: 3px 8px; border-radius: 3px; }"
+            )
+        else:
+            self.btn_sync_video_view.setText("映像同期ズーム: OFF")
+            self.btn_sync_video_view.setStyleSheet("padding: 3px 8px;")
+
+    def fit_entire_map(self):
+        if self.follow_drone_enabled:
+            self.btn_follow_drone.setChecked(False)
+        if self.sync_video_view_enabled:
+            self.btn_sync_video_view.setChecked(False)
+        rect = self.scene.itemsBoundingRect()
+        rect.adjust(-20, -20, 20, 20)
+        self.view.fit_rect_preserving_orientation(rect)
+
+    def rotate_map(self):
+        if self.sync_video_view_enabled:
+            self.btn_sync_video_view.blockSignals(True)
+            self.btn_sync_video_view.setChecked(False)
+            self.btn_sync_video_view.blockSignals(False)
+            self.sync_video_view_enabled = False
+            self._update_sync_video_button_style(False)
+        if hasattr(self, "view"):
+            self.view.rotate_view(90)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.sync_video_view_enabled and hasattr(self, "drone_marker") and self.drone_marker.isVisible():
+            pos = self.drone_marker.pos()
+            self._apply_video_synced_view(pos.x(), pos.y())
+
+    def setup_drone_marker(self):
+        self.drone_marker = QGraphicsRectItem(
+            -self.drone_width / 2.0, -self.drone_height / 2.0, self.drone_width, self.drone_height
+        )
+        self.drone_marker.setBrush(Qt.NoBrush)
+        self.drone_marker.setPen(QPen(QColor(220, 38, 38), 4))
+        self.drone_marker.setZValue(2.0)
+        self.drone_marker.setVisible(False)
+        self.scene.addItem(self.drone_marker)
+
+        self.selected_panel_marker = QGraphicsRectItem()
+        self.selected_panel_marker.setBrush(Qt.NoBrush)
+        self.selected_panel_marker.setPen(QPen(QColor(0, 200, 255), 3.5, Qt.DashLine))
+        self.selected_panel_marker.setZValue(3.5)
+        self.selected_panel_marker.setVisible(False)
+        self.scene.addItem(self.selected_panel_marker)
+
+    def load_simulation_data(self, csv_path: Path):
+        self.simulation_data = []
+        self.sim_times = []
+        self.sim_by_frame = {}
+        self.last_jumped_panel_id = None
+        self.jump_candidate_times = []
+
+        if not csv_path.is_file():
+            self.add_log("位置推定データ(drone_loc.csv)が見つかりません。")
+            return
+
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                try:
+                    t = float(row["video_time_s"])
+                    x = float(row["estimated_center_x"])
+                    y = float(row["estimated_center_y"])
+                    if not math.isnan(x) and not math.isnan(y):
+                        self.simulation_data.append({"t": t, "x": x, "y": y})
+                        self.sim_times.append(t)
+                        if "frame_idx" in row and row["frame_idx"] != "":
+                            self.sim_by_frame[int(float(row["frame_idx"]))] = (x, y)
+                except (ValueError, KeyError):
+                    pass
+
+        self.add_log(f"位置推定データを読み込みました: {len(self.simulation_data)}フレーム分")
+
+    def _find_best_pass_candidates(self, panel_x: float, panel_y: float) -> list[dict[str, Any]]:
+        half_w = self.drone_width / 2.0
+        half_h = self.drone_height / 2.0
+
+        in_view_points = []
+        for idx, pt in enumerate(self.simulation_data):
+            dx = abs(pt["x"] - panel_x)
+            dy = abs(pt["y"] - panel_y)
+            if dx <= half_w and dy <= half_h:
+                dist = math.hypot(dx, dy)
+                in_view_points.append({"frame_idx": idx, "t": pt["t"], "x": pt["x"], "y": pt["y"], "dist": dist, "in_view": True})
+
+        if in_view_points:
+            passes: list[list[dict[str, Any]]] = [[in_view_points[0]]]
+            for pt in in_view_points[1:]:
+                if pt["t"] - passes[-1][-1]["t"] > 2.0:
+                    passes.append([pt])
+                else:
+                    passes[-1].append(pt)
+
+            best_per_pass = [min(group, key=lambda p: p["dist"]) for group in passes]
+            best_per_pass.sort(key=lambda p: p["dist"])
+            return best_per_pass
+
+        nearest_idx = min(
+            range(len(self.simulation_data)),
+            key=lambda i: math.hypot(self.simulation_data[i]["x"] - panel_x, self.simulation_data[i]["y"] - panel_y),
+        )
+        nearest = self.simulation_data[nearest_idx]
+        dist = math.hypot(nearest["x"] - panel_x, nearest["y"] - panel_y)
+        return [{"frame_idx": nearest_idx, "t": nearest["t"], "x": nearest["x"], "y": nearest["y"], "dist": dist, "in_view": False}]
+
+    def handle_panel_right_clicked_event(self, panel_id: str, panel_x: float, panel_y: float):
+        # 選択中パネルのハイライト表示
+        item = self.panel_items.get(panel_id)
+        if item and hasattr(self, "selected_panel_marker"):
+            pad = 4.0
+            self.selected_panel_marker.setRect(
+                panel_x - (item.panel_width / 2.0) - pad,
+                panel_y - (item.panel_height / 2.0) - pad,
+                item.panel_width + pad * 2.0,
+                item.panel_height + pad * 2.0,
+            )
+            self.selected_panel_marker.setVisible(True)
+
+        if not self.simulation_data:
+            self.view.centerOn(panel_x, panel_y)
+            self.add_log(f"パネルID: {panel_id} を選択しました（位置データ未読込のため配置図中央へ移動）。")
+            return
+
+        if self.last_jumped_panel_id == panel_id and self.jump_candidate_times:
+            self.jump_candidate_index = (self.jump_candidate_index + 1) % len(self.jump_candidate_times)
+        else:
+            self.last_jumped_panel_id = panel_id
+            self.jump_candidate_times = self._find_best_pass_candidates(panel_x, panel_y)
+            self.jump_candidate_index = 0
+
+        target = self.jump_candidate_times[self.jump_candidate_index]
+        self.frame_player.pause()
+        self.frame_player.seek_time_s(target["t"], emit_signal=True)
+
+        if not self.follow_drone_enabled and not self.sync_video_view_enabled:
+            self.view.centerOn(panel_x, panel_y)
+
+        status_txt = "画角内" if target["in_view"] else "画角外(最寄り地点)"
+        cand_info = f"候補 {self.jump_candidate_index + 1}/{len(self.jump_candidate_times)}"
+        self.add_log(
+            f"[ジャンプ] パネルID: {panel_id} ({status_txt}, {cand_info}) -> "
+            f"時間: {target['t']:.2f}秒 (距離: {target['dist']:.1f})"
+        )
+
+    def handle_panel_clicked_event(self, panel_id: str, new_type: str):
+        self.panel_types[panel_id] = normalize_panel_category(new_type)
+        self._refresh_anomaly_summary_and_table()
+        if self.project_state is not None:
+            ProjectManager.save_panel_states(self.project_state, self.panel_types)
+            ProjectManager.save_project_meta(self.project_state)
+
+    def load_panel_info_csv(self):
+        default_dir = str(self.project_state.project_dir) if self.project_state else str(BASE_DIR)
+        csv_path, _ = QFileDialog.getOpenFileName(
+            self, "判定結果CSVを読み込む", default_dir, "CSVファイル (*.csv);;すべてのファイル (*)"
+        )
+        if not csv_path:
+            return
+
+        applied_count = 0
+        unmatched_count = 0
+        try:
+            for enc in ("utf-8-sig", "utf-8", "shift_jis"):
+                try:
+                    with open(csv_path, mode="r", newline="", encoding=enc) as f:
+                        rows = list(csv.DictReader(f))
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                raise UnicodeDecodeError("csv", b"", 0, 1, "文字コードを判別できませんでした")
+
+            for row in rows:
+                panel_id = (row.get("Final_ID") or row.get("panel_id") or row.get("ID") or "").strip()
+                raw_type = (row.get("Type") or row.get("final_label") or row.get("label") or "").strip()
+                if not panel_id:
+                    continue
+                if panel_id in self.panel_items:
+                    norm_type = self.panel_items[panel_id].set_panel_type(raw_type)
+                    self.panel_types[panel_id] = norm_type
+                    applied_count += 1
+                else:
+                    unmatched_count += 1
+
+            self._refresh_anomaly_summary_and_table()
+            self.scene.update()
+            if self.project_state is not None:
+                ProjectManager.save_panel_states(self.project_state, self.panel_types)
+                ProjectManager.save_project_meta(self.project_state)
+
+            self.add_log(
+                f"CSV適用完了 ({os.path.basename(csv_path)}): 反映={applied_count}件 / 未一致ID={unmatched_count}件"
+            )
+        except Exception as e:
+            self.add_log(f"CSV読み込みエラー: {e}")
+
+    def load_panels_from_csv(self, filepath: str, layout_id: int):
+        try:
+            with open(filepath, newline="", encoding="utf-8") as csvfile:
+                reader = csv.DictReader(csvfile)
+                offset_x = 600.0
+                offset_y = -800.0
+
+                for row in reader:
+                    panel_id = row.get("Final_ID", "unknown")
+                    x = float(row["x_coord"])
+                    y = float(row["y_coord"])
+
+                    panel_type = normalize_panel_category(row.get("Type", "normal"))
+                    self.panel_types[panel_id] = panel_type
+
+                    if layout_id == 0:
+                        panel = SolarPanelItem(panel_id, x, y, PANEL_WIDTH_ID2, PANEL_HEIGHT_ID2)
+                    elif layout_id == 1:
+                        panel = SolarPanelItem(panel_id, x, y, PANEL_WIDTH_ID1, PANEL_HEIGHT_ID1)
+                    elif layout_id == 2:
+                        x_r = -y + offset_x
+                        y_r = x + offset_y
+                        panel = SolarPanelItem(panel_id, x_r, y_r, PANEL_WIDTH_ID2, PANEL_HEIGHT_ID2)
+                    else:
+                        continue
+
+                    panel.set_panel_type(panel_type)
+                    panel.signals.clicked.connect(self.handle_panel_clicked_event)
+                    panel.signals.right_clicked.connect(self.handle_panel_right_clicked_event)
+                    self.scene.addItem(panel)
+                    self.panel_items[panel_id] = panel
+
+        except FileNotFoundError:
+            self.add_log(f"警告: 配置図CSVが見つかりませんでした ({filepath})")
+        except KeyError as e:
+            self.add_log(f"CSVの列名エラー: {e} という列が見つかりません。")
+
+    def change_params_map(self, *_args, save_meta: bool = True):
+        selected = self.combo_panel.currentText()
+        if selected == "電気所1,2":
+            self.timestamp_path = TIMESTAMP_CSV_PATH_ID2
+            self.drone_width = DRONE_WIDTH_ID2
+            self.drone_height = DRONE_HEIGHT_ID2
+        elif selected == "電気所3,4":
+            self.timestamp_path = TIMESTAMP_CSV_PATH_ID1
+            self.drone_width = DRONE_WIDTH_ID1
+            self.drone_height = DRONE_HEIGHT_ID1
+
+        self.set_map(selected)
+        if save_meta and self.project_state is not None:
+            self.project_state.map_selection = selected
+            ProjectManager.save_project_meta(self.project_state)
+
+    def set_map(self, selected_text: str):
+        self._clear_live_anomaly_items()
+        self.scene.clear()
+        self.panel_items.clear()
+        self.panel_types.clear()
+        self.last_jumped_panel_id = None
+        self.jump_candidate_times = []
+
+        self.view.resetTransform()
+        self.view.current_rotation = 0
+
+        if selected_text == "電気所1,2":
+            self.load_panels_from_csv(PANEL_ID2_1_PATH, 0)
+            self.load_panels_from_csv(PANEL_ID2_2_PATH, 2)
+        elif selected_text == "電気所3,4":
+            self.load_panels_from_csv(PANEL_ID1_PATH, 1)
+
+        self.setup_drone_marker()
+        self._refresh_anomaly_summary_and_table()
+        rect = self.scene.itemsBoundingRect()
+        rect.adjust(-20, -20, 20, 20)
+        self.view.fit_rect_preserving_orientation(rect)
+
+    # -----------------------------------------------------------------
+    # 詳細設定・UI状態更新・ワーカーコールバック
+    # -----------------------------------------------------------------
+    def open_settings_dialog(self):
+        dlg = SettingsDialog(self.app_config, self)
+        if dlg.exec():
+            self.app_config = dlg.get_config()
+            save_app_config(self.app_config)
+            self.frame_player.set_app_config(self.app_config)
+            self.add_log(
+                f"設定を保存しました (プリセット: {self.app_config['model_preset']}, "
+                f"分類形式: {self.app_config['paths'].get('cls_model_type', 'auto')}, "
+                f"確定フレーム数: {self.app_config['voting']['confirm_threshold']})"
+            )
+
+    def _on_worker_progress(self, current: int, total: int, stage_name: str):
+        self.lbl_progress_stage.setText(stage_name)
+        if total > 0:
+            pct = int(round((current / total) * 100))
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(max(0, min(100, pct)))
+
+    def _on_worker_error(self, err_msg: str):
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.lbl_progress_stage.setText("エラー停止")
+        self._set_controls_enabled(True)
+        self.add_log(f"エラーが発生しました: {err_msg}")
+        QMessageBox.critical(self, "処理エラー", err_msg)
+
+    def _set_controls_enabled(self, enabled: bool):
+        self.btn_new_project.setEnabled(enabled)
+        self.btn_open_project.setEnabled(enabled)
+        self.btn_settings.setEnabled(enabled)
+        self.btn_auto_map.setEnabled(enabled)
+        self.btn_load_csv.setEnabled(enabled)
+        self.combo_panel.setEnabled(enabled)
+        if enabled:
+            self._update_ui_state()
+        else:
+            self.btn_run_analysis.setEnabled(False)
+            self.btn_export.setEnabled(False)
+
+    def _update_ui_state(self):
+        has_proj = self.project_state is not None
+        self.btn_run_analysis.setEnabled(has_proj)
+        self.btn_export.setEnabled(has_proj)
+        if has_proj and self.project_state is not None:
+            status_tag = "解析済" if self.analysis_data is not None else "未解析"
+            vname = Path(self.project_state.video_path).name
+            self.project_info_edit.setText(
+                f"[{status_tag}] {self.project_state.project_name}  |  動画: {vname}  |  フォルダ: {self.project_state.project_dir}"
+            )
+        else:
+            self.project_info_edit.clear()
+
+    def add_log(self, text: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_area.append(f"[{ts}] {text}")
+        cursor = self.log_area.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.log_area.setTextCursor(cursor)
+
+
+def main():
+    dirname = os.path.dirname(PySide6.__file__)
+    plugin_path = os.path.join(dirname, "plugins", "platforms")
+    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = plugin_path
+
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
