@@ -537,6 +537,28 @@ def save_comparison_plots(summary_df: pd.DataFrame, cond_df: pd.DataFrame, out_d
         fig.savefig(out_dir / "comparison_score_thresholds.png", dpi=150, bbox_inches="tight")
         plt.close(fig)
 
+    # 5. モデルごとの Anomaly Binary F1 比較（標準 argmax 推論・スコア順）
+    anom_sorted = summary_df.sort_values("anomaly_binary_f1", ascending=True).reset_index(drop=True)
+    fig_height = max(5.0, len(anom_sorted) * 0.35)
+    fig, ax = plt.subplots(figsize=(10, fig_height))
+    bars = ax.barh(anom_sorted["run_id"], anom_sorted["anomaly_binary_f1"], color="#2b7bba", height=0.7)
+    for bar, val in zip(bars, anom_sorted["anomaly_binary_f1"]):
+        ax.text(
+            min(val + 0.01, 1.04),
+            bar.get_y() + bar.get_height() / 2,
+            f"{val:.4f}",
+            va="center",
+            ha="left",
+            fontsize=8,
+        )
+    ax.set_xlim(0.0, 1.12)
+    ax.set_xlabel("Anomaly Binary F1 (Normal vs Any Anomaly)")
+    ax.set_title("Anomaly Binary F1 by Model (Standard Argmax)")
+    ax.grid(True, axis="x", alpha=0.4)
+    fig.tight_layout()
+    fig.savefig(out_dir / "comparison_model_anomaly_binary_f1.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
 
 # =====================================================================
 # 6. メイン評価パイプライン
