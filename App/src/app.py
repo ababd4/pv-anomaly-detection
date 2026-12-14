@@ -60,7 +60,7 @@ from frame_player import FrameSequenceWidget
 from project_manager import ProjectManager, ProjectState
 from settings_dialog import SettingsDialog
 from spatial_mapper import (
-    build_realtime_tracked_panels,
+    generate_panel_layout_csv,
     get_live_frame_anomalies,
     map_anomalies_to_nearest_panels,
     normalize_panel_category,
@@ -93,6 +93,8 @@ PANEL_ID2_1_PATH = str(APP_DIR / "data" / "ID2_1.csv")
 PANEL_ID2_2_PATH = str(APP_DIR / "data" / "ID2_2.csv")
 TIMESTAMP_CSV_PATH_ID1 = str(APP_DIR / "data" / "time_stamp1.csv")
 TIMESTAMP_CSV_PATH_ID2 = str(APP_DIR / "data" / "time_stamp2.csv")
+
+AUTO_GENERATED_LAYOUT_FILENAME = "auto_generated_layout.csv"
 
 CATEGORY_LABELS_JP = {
     "normal": "正常",
@@ -312,12 +314,25 @@ class SolarPanelItem(QGraphicsRectItem):
         "crack": QColor(255, 225, 60, 220),     # 黄
     }
 
-    def __init__(self, panel_id: str, x: float, y: float, width: float, height: float):
+    def __init__(
+        self,
+        panel_id: str,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        from_left: int | None = None,
+        from_right: int | None = None,
+        row_index: int | None = None,
+    ):
         super().__init__()
         self.signals = PanelSignals()
 
         self.panel_id = panel_id
         self.panel_type = "normal"
+        self.from_left = from_left
+        self.from_right = from_right
+        self.row_index = row_index
         self.update_geometry(x, y, width, height)
 
         self.set_panel_type("normal")
@@ -344,7 +359,11 @@ class SolarPanelItem(QGraphicsRectItem):
         else:
             self.setPen(QPen(QColor(180, 20, 20), 1.8))
             self.setZValue(1.0)
-        self.setToolTip(f"パネルID: {self.panel_id} ({CATEGORY_LABELS_JP.get(norm, norm)})")
+
+        pos_info = ""
+        if self.from_left is not None and self.from_right is not None:
+            pos_info = f" [左から{self.from_left}枚目 / 右から{self.from_right}枚目]"
+        self.setToolTip(f"パネルID: {self.panel_id}{pos_info} ({CATEGORY_LABELS_JP.get(norm, norm)})")
         return norm
 
     def mousePressEvent(self, event):
@@ -399,11 +418,11 @@ class MainWindow(QMainWindow):
         self._update_ui_state()
 
         if self.app_mode == "debug":
-            self.add_log("[DEBUGモード] 起動しました。物体追跡データから配置図をリアルタイム生成＆自動チェックします。")
+            self.add_log("[DEBUGモード] 起動しました。解析完了時に配置図CSVをプロジェクトフォルダへ自動生成し、異常を自動チェックします。")
 
     def _update_window_title(self):
         if self.app_mode == "debug":
-            self.setWindowTitle("PV-Anomaly-Detection [DEBUG: リアルタイム配置図生成]")
+            self.setWindowTitle("PV-Anomaly-Detection [DEBUG: 解析時配置図CSV自動生成]")
         else:
             self.setWindowTitle("PV-Anomaly-Detection")
 
@@ -418,8 +437,6 @@ class MainWindow(QMainWindow):
 
         self.panel_types: dict[str, str] = {}
         self.panel_items: dict[str, SolarPanelItem] = {}
-        self.manual_panel_overrides: set[str] = set()
-        self.debug_logged_anomalies: set[str] = set()
 
         self.simulation_data: list[dict[str, float]] = []
         self.sim_times: list[float] = []
@@ -590,7 +607,7 @@ class MainWindow(QMainWindow):
         self.combo_app_mode.addItems(["Release", "Debug"])
         self.combo_app_mode.setCurrentText("Debug" if self.app_mode == "debug" else "Release")
         self.combo_app_mode.setToolTip(
-            "Release: CSV配置図を使用 / Debug: 物体追跡から配置図をリアルタイム生成し自動チェック"
+            "Release: 既存CSV配置図を使用 / Debug: 解析処理時に配置図CSVを自動生成して表示"
         )
         self.combo_app_mode.currentTextChanged.connect(self._on_app_mode_changed)
         self._update_mode_combo_style()
@@ -741,6 +758,11 @@ class MainWindow(QMainWindow):
         else:
             self.combo_app_mode.setStyleSheet("padding: 2px 6px;")
 
+    def _get_debug_layout_csv_path(self) -> Path | None:
+        if self.project_state is None:
+            return None
+        return self.project_state.project_dir / AUTO_GENERATED_LAYOUT_FILENAME
+
     def _on_app_mode_changed(self, text: str):
         new_mode = "debug" if text.strip().lower() == "debug" else "release"
         if new_mode == self.app_mode:
@@ -751,11 +773,12 @@ class MainWindow(QMainWindow):
         self.set_map(self.combo_panel.currentText())
 
         if self.app_mode == "debug":
-            self.add_log("[DEBUGモード] 切り替えました: 物体追跡データから配置図をリアルタイム生成＆自動チェックします。")
-            self.on_video_frame_changed(
-                self.frame_player.current_frame_idx,
-                self.frame_player.current_frame_idx / max(self.frame_player.fps, 1e-6),
-            )
+            self.add_log("[DEBUGモード] 切り替えました: 解析完了時に配置図CSVをプロジェクトフォルダへ自動生成・表示します。")
+            debug_csv = self._get_debug_layout_csv_path()
+            if debug_csv is not None and debug_csv.is_file():
+                self._load_debug_generated_layout(debug_csv)
+            elif self.analysis_data is not None and self.simulation_data:
+                self._generate_and_display_debug_layout_csv()
         else:
             self.add_log("[RELEASEモード] 切り替えました: 標準のCSV配置図を使用します。")
             if self.project_state is not None and self.project_state.panel_state_path.is_file():
@@ -768,10 +791,11 @@ class MainWindow(QMainWindow):
                     self._refresh_anomaly_summary_and_table()
                 except Exception:
                     pass
-            self.on_video_frame_changed(
-                self.frame_player.current_frame_idx,
-                self.frame_player.current_frame_idx / max(self.frame_player.fps, 1e-6),
-            )
+
+        self.on_video_frame_changed(
+            self.frame_player.current_frame_idx,
+            self.frame_player.current_frame_idx / max(self.frame_player.fps, 1e-6),
+        )
 
     # -----------------------------------------------------------------
     # プロジェクト管理（新規作成 / 既存プロジェクトを開く）
@@ -853,7 +877,16 @@ class MainWindow(QMainWindow):
             self.combo_panel.blockSignals(False)
             self.change_params_map(save_meta=False)
 
-            if self.app_mode == "release":
+            if state.drone_loc_path.is_file():
+                self.load_simulation_data(state.drone_loc_path)
+
+            if self.app_mode == "debug":
+                debug_csv = self._get_debug_layout_csv_path()
+                if debug_csv is not None and debug_csv.is_file():
+                    self._load_debug_generated_layout(debug_csv)
+                elif self.analysis_data is not None and self.simulation_data:
+                    self._generate_and_display_debug_layout_csv()
+            else:
                 for pid, ptype in saved_panel_types.items():
                     if pid in self.panel_items:
                         norm = self.panel_items[pid].set_panel_type(ptype)
@@ -878,7 +911,6 @@ class MainWindow(QMainWindow):
                 )
 
             if state.drone_loc_path.is_file():
-                self.load_simulation_data(state.drone_loc_path)
                 self.on_video_frame_changed(0, 0.0)
             else:
                 self._run_location_estimation_async()
@@ -916,7 +948,7 @@ class MainWindow(QMainWindow):
         self.on_video_frame_changed(self.frame_player.current_frame_idx, 0.0)
 
     # -----------------------------------------------------------------
-    # 解析実行
+    # 解析実行（Debugモード時は解析完了時に配置図CSVをプロジェクトフォルダへ自動生成）
     # -----------------------------------------------------------------
     def run_analysis(self):
         if self.project_state is None:
@@ -961,7 +993,7 @@ class MainWindow(QMainWindow):
         self.frame_player.set_analysis_data(self.analysis_data, self.app_config)
 
         if self.app_mode == "debug":
-            self._update_realtime_generated_map(self.frame_player.current_frame_idx)
+            self._generate_and_display_debug_layout_csv()
         else:
             self.apply_detected_anomalies_to_map()
 
@@ -972,6 +1004,92 @@ class MainWindow(QMainWindow):
 
         self._set_controls_enabled(True)
         self._update_ui_state()
+
+    def _generate_and_display_debug_layout_csv(self) -> None:
+        """
+        [Debugモード専用]
+        解析結果とドローン位置情報から重複除外・左右採番を行った配置図CSVを
+        プロジェクトフォルダへ作成し、完了後に配置図ビューへ表示して異常を自動チェックする。
+        """
+        if self.project_state is None or self.analysis_data is None:
+            return
+        if not self.simulation_data:
+            self.add_log("ドローン位置推定データがないため、配置図CSVの自動生成をスキップしました。")
+            return
+
+        debug_csv_path = self._get_debug_layout_csv_path()
+        if debug_csv_path is None:
+            return
+
+        anomaly_labels = {
+            normalize_cls_label(lbl)
+            for lbl in self.app_config.get("voting", {}).get(
+                "anomaly_labels", ["cluster_disconnection", "hotspot", "crack"]
+            )
+        }
+
+        records, excluded_count = generate_panel_layout_csv(
+            analysis_data=self.analysis_data,
+            sim_by_frame=self.sim_by_frame,
+            sim_times=self.sim_times,
+            sim_data=self.simulation_data,
+            drone_width=self.drone_width,
+            drone_height=self.drone_height,
+            anomaly_labels=anomaly_labels,
+            output_csv_path=debug_csv_path,
+        )
+
+        self.add_log(
+            f"[DEBUG] 配置図CSVをプロジェクトフォルダに生成しました: {debug_csv_path.name} "
+            f"(有効パネル: {len(records)}枚 / 重複除外: {excluded_count}枚)"
+        )
+
+        self._load_debug_generated_layout(debug_csv_path)
+
+        # 生成した配置図の異常マッピングとパネル状態をプロジェクトへ保存
+        mappings = [
+            {
+                "track_id": r["track_id"],
+                "panel_id": r["Final_ID"],
+                "category": r["Type"],
+                "raw_label": r["raw_label"],
+                "est_x": r["x_coord"],
+                "est_y": r["y_coord"],
+                "distance": 0.0,
+                "best_frame": r["best_frame"],
+                "confirmed": r["confirmed"],
+            }
+            for r in records
+            if r["Type"] != "normal"
+        ]
+        self.project_state.anomaly_mappings = mappings
+        ProjectManager.save_panel_states(self.project_state, self.panel_types)
+        ProjectManager.save_project_meta(self.project_state)
+        self._refresh_anomaly_summary_and_table()
+
+    def _load_debug_generated_layout(self, csv_path: Path) -> None:
+        """
+        プロジェクトフォルダ内の自動生成配置図CSVを読み込んで配置図上に描画する。
+        """
+        self._clear_live_anomaly_items()
+        self.scene.clear()
+        self.panel_items.clear()
+        self.panel_types.clear()
+        self.last_jumped_panel_id = None
+        self.jump_candidate_times = []
+
+        self.view.resetTransform()
+        self.view.current_rotation = 0
+
+        self.load_panels_from_csv(str(csv_path), layout_id=0)
+        self.setup_drone_marker()
+        self._refresh_anomaly_summary_and_table()
+
+        rect = self.scene.itemsBoundingRect()
+        if rect.isNull() or rect.width() <= 0 or rect.height() <= 0:
+            rect = QRectF(-self.drone_width, -self.drone_height, self.drone_width * 2.0, self.drone_height * 2.0)
+        rect.adjust(-20, -20, 20, 20)
+        self.view.fit_rect_preserving_orientation(rect)
 
     # -----------------------------------------------------------------
     # 出力ボタン
@@ -1031,11 +1149,32 @@ class MainWindow(QMainWindow):
 
     def _write_panel_csv(self, csv_path: Path) -> None:
         csv_path.parent.mkdir(parents=True, exist_ok=True)
+        has_lr_info = any(
+            item.from_left is not None and item.from_right is not None for item in self.panel_items.values()
+        )
         with open(csv_path, mode="w", newline="", encoding="utf-8") as csvfile:
-            writer = csv.DictWriter(csvfile, fieldnames=["Final_ID", "Type"])
-            writer.writeheader()
-            for panel_id, panel_type in self.panel_types.items():
-                writer.writerow({"Final_ID": panel_id, "Type": normalize_panel_category(panel_type)})
+            if has_lr_info:
+                fieldnames = ["Final_ID", "Type", "row_index", "from_left", "from_right", "position_from_left", "position_from_right"]
+                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+                writer.writeheader()
+                for panel_id, panel_type in self.panel_types.items():
+                    item = self.panel_items.get(panel_id)
+                    fl = item.from_left if item else None
+                    fr = item.from_right if item else None
+                    writer.writerow({
+                        "Final_ID": panel_id,
+                        "Type": normalize_panel_category(panel_type),
+                        "row_index": item.row_index if item and item.row_index is not None else "",
+                        "from_left": fl if fl is not None else "",
+                        "from_right": fr if fr is not None else "",
+                        "position_from_left": f"左から{fl}枚目" if fl is not None else "",
+                        "position_from_right": f"右から{fr}枚目" if fr is not None else "",
+                    })
+            else:
+                writer = csv.DictWriter(csvfile, fieldnames=["Final_ID", "Type"])
+                writer.writeheader()
+                for panel_id, panel_type in self.panel_types.items():
+                    writer.writerow({"Final_ID": panel_id, "Type": normalize_panel_category(panel_type)})
 
     def _write_scene_pdf(self, pdf_path: Path) -> None:
         pdf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1069,7 +1208,7 @@ class MainWindow(QMainWindow):
                 item.setVisible(True)
 
     # -----------------------------------------------------------------
-    # 動画フレーム同期・配置図追従・リアルタイム生成（Debug）・自動マッピング（Release）
+    # 動画フレーム同期・配置図追従・リアルタイム異常範囲表示
     # -----------------------------------------------------------------
     def _on_slider_moved(self, value: int):
         self.frame_player.pause()
@@ -1107,10 +1246,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "drone_marker"):
             self.drone_marker.setVisible(True)
             self.drone_marker.setPos(dx, dy)
-
-        # Debugモード時は物体追跡から配置図そのものをリアルタイム生成＆自動チェック
-        if self.app_mode == "debug":
-            self._update_realtime_generated_map(frame_idx)
 
         # 右側の配置図上に「今このフレームで異常が出ている範囲」を色分け描画
         self._update_live_anomaly_regions_on_map(frame_idx, dx, dy)
@@ -1183,113 +1318,10 @@ class MainWindow(QMainWindow):
             self.scene.addItem(rect_item)
             self.live_anomaly_items.append(rect_item)
 
-    def _update_realtime_generated_map(self, frame_idx: int) -> None:
-        """
-        [Debugモード専用]
-        物体追跡結果から現在フレームまでに検出されたパネルを配置図へリアルタイム生成し、
-        異常と判定されたパネルは生成時に自動チェックする。
-        """
-        if self.analysis_data is None or not self.simulation_data:
-            return
-
-        anomaly_labels = {
-            normalize_cls_label(lbl)
-            for lbl in self.app_config.get("voting", {}).get(
-                "anomaly_labels", ["cluster_disconnection", "hotspot", "crack"]
-            )
-        }
-
-        tracked_panels = build_realtime_tracked_panels(
-            current_frame_idx=frame_idx,
-            analysis_data=self.analysis_data,
-            sim_by_frame=self.sim_by_frame,
-            sim_times=self.sim_times,
-            sim_data=self.simulation_data,
-            drone_width=self.drone_width,
-            drone_height=self.drone_height,
-            anomaly_labels=anomaly_labels,
-        )
-
-        active_pids = {p["panel_id"] for p in tracked_panels}
-
-        # シークを戻した際など、現フレーム時点では未登場のパネルをシーンから削除
-        removed_pids = [pid for pid in self.panel_items if pid not in active_pids]
-        for pid in removed_pids:
-            item = self.panel_items.pop(pid)
-            if item.scene() is self.scene:
-                self.scene.removeItem(item)
-            self.panel_types.pop(pid, None)
-            self.manual_panel_overrides.discard(pid)
-
-        state_changed = bool(removed_pids)
-        generated_mappings: list[dict[str, Any]] = []
-
-        for pinfo in tracked_panels:
-            pid = pinfo["panel_id"]
-            cx = pinfo["center_x"]
-            cy = pinfo["center_y"]
-            pw = pinfo["width"]
-            ph = pinfo["height"]
-            auto_cat = pinfo["category"]
-
-            if pid not in self.panel_items:
-                # 新規トラックを配置図パネルとしてリアルタイム生成
-                panel = SolarPanelItem(pid, cx, cy, pw, ph)
-                panel.signals.clicked.connect(self.handle_panel_clicked_event)
-                panel.signals.right_clicked.connect(self.handle_panel_right_clicked_event)
-                self.scene.addItem(panel)
-                self.panel_items[pid] = panel
-
-                # 生成時に自動チェックを実行
-                norm_cat = panel.set_panel_type(auto_cat)
-                self.panel_types[pid] = norm_cat
-                state_changed = True
-
-                if norm_cat != "normal" and pid not in self.debug_logged_anomalies:
-                    self.debug_logged_anomalies.add(pid)
-                    self.add_log(
-                        f"[DEBUG自動生成・チェック] {pid} を配置図に生成 -> "
-                        f"{CATEGORY_LABELS_JP.get(norm_cat, norm_cat)} (Frame: {pinfo['best_frame']})"
-                    )
-            else:
-                panel = self.panel_items[pid]
-                panel.update_geometry(cx, cy, pw, ph)
-                if pid not in self.manual_panel_overrides:
-                    prev_cat = self.panel_types.get(pid, "normal")
-                    norm_cat = panel.set_panel_type(auto_cat)
-                    if norm_cat != prev_cat:
-                        self.panel_types[pid] = norm_cat
-                        state_changed = True
-                        if norm_cat != "normal" and pid not in self.debug_logged_anomalies:
-                            self.debug_logged_anomalies.add(pid)
-                            self.add_log(
-                                f"[DEBUG自動チェック] {pid} -> "
-                                f"{CATEGORY_LABELS_JP.get(norm_cat, norm_cat)} (Frame: {pinfo['best_frame']})"
-                            )
-
-            current_cat = self.panel_types.get(pid, "normal")
-            if current_cat != "normal":
-                generated_mappings.append({
-                    "track_id": pinfo["track_id"],
-                    "panel_id": pid,
-                    "category": current_cat,
-                    "raw_label": pinfo["raw_label"],
-                    "est_x": round(cx, 2),
-                    "est_y": round(cy, 2),
-                    "distance": 0.0,
-                    "best_frame": int(pinfo["best_frame"]),
-                    "confirmed": bool(pinfo["confirmed"]),
-                })
-
-        if state_changed:
-            if self.project_state is not None:
-                self.project_state.anomaly_mappings = generated_mappings
-            self._refresh_anomaly_summary_and_table()
-
     def apply_detected_anomalies_to_map(self):
         """
         Releaseモード: 動画上の生の検出座標とCSVのパネル座標を直接照合し、最寄りパネルを異常へ自動変更する
-        Debugモード: 物体追跡データから現在フレームまでの配置図生成と自動チェックを実行する
+        Debugモード: 解析結果から配置図CSVをプロジェクトフォルダへ再生成し、配置図とチェック状態を更新する
         """
         if self.analysis_data is None:
             self.add_log("解析データがないため、配置図への自動反映をスキップしました。")
@@ -1299,15 +1331,7 @@ class MainWindow(QMainWindow):
             return
 
         if self.app_mode == "debug":
-            self.manual_panel_overrides.clear()
-            self._update_realtime_generated_map(self.frame_player.current_frame_idx)
-            if self.project_state is not None:
-                ProjectManager.save_panel_states(self.project_state, self.panel_types)
-                ProjectManager.save_project_meta(self.project_state)
-            self._refresh_anomaly_summary_and_table()
-            self.add_log(
-                f"[DEBUG] 追跡パネル {len(self.panel_items)}件を配置図にリアルタイム生成し、異常を自動チェックしました。"
-            )
+            self._generate_and_display_debug_layout_csv()
             return
 
         anomaly_labels = {
@@ -1389,9 +1413,18 @@ class MainWindow(QMainWindow):
         self.anomaly_table.setRowCount(len(abnormal_panels))
         for row_idx, (pid, cat) in enumerate(abnormal_panels):
             item_obj = self.panel_items.get(pid)
-            coord_str = f"({item_obj.center_x:.1f}, {item_obj.center_y:.1f})" if item_obj else "-"
+            if item_obj:
+                lr_str = (
+                    f" (左{item_obj.from_left}/右{item_obj.from_right})"
+                    if item_obj.from_left is not None and item_obj.from_right is not None
+                    else ""
+                )
+                coord_str = f"({item_obj.center_x:.1f}, {item_obj.center_y:.1f}){lr_str}"
+            else:
+                coord_str = "-"
+
             m_info = mapping_by_panel.get(pid)
-            tid_str = f"ID:{m_info['track_id']}" if m_info else ("追跡生成" if self.app_mode == "debug" else "手動/CSV")
+            tid_str = f"ID:{m_info['track_id']}" if m_info else ("自動生成" if self.app_mode == "debug" else "手動/CSV")
             frame_str = str(m_info["best_frame"]) if m_info and "best_frame" in m_info else "-"
 
             self.anomaly_table.setItem(row_idx, 0, QTableWidgetItem(pid))
@@ -1632,11 +1665,37 @@ class MainWindow(QMainWindow):
 
     def handle_panel_clicked_event(self, panel_id: str, new_type: str):
         self.panel_types[panel_id] = normalize_panel_category(new_type)
-        self.manual_panel_overrides.add(panel_id)
         self._refresh_anomaly_summary_and_table()
         if self.project_state is not None:
             ProjectManager.save_panel_states(self.project_state, self.panel_types)
             ProjectManager.save_project_meta(self.project_state)
+            if self.app_mode == "debug":
+                self._sync_debug_csv_types()
+
+    def _sync_debug_csv_types(self) -> None:
+        """
+        Debugモードで手動クリック変更があった際、プロジェクトフォルダ内の自動生成CSVのTypeも同期更新する。
+        """
+        debug_csv = self._get_debug_layout_csv_path()
+        if debug_csv is None or not debug_csv.is_file():
+            return
+        try:
+            with open(debug_csv, mode="r", newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                fieldnames = reader.fieldnames or []
+                rows = list(reader)
+            if not fieldnames:
+                return
+            for row in rows:
+                pid = row.get("Final_ID", "")
+                if pid in self.panel_types:
+                    row["Type"] = normalize_panel_category(self.panel_types[pid])
+            with open(debug_csv, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+        except Exception:
+            pass
 
     def load_panel_info_csv(self):
         default_dir = str(self.project_state.project_dir) if self.project_state else str(BASE_DIR)
@@ -1667,7 +1726,6 @@ class MainWindow(QMainWindow):
                 if panel_id in self.panel_items:
                     norm_type = self.panel_items[panel_id].set_panel_type(raw_type)
                     self.panel_types[panel_id] = norm_type
-                    self.manual_panel_overrides.add(panel_id)
                     applied_count += 1
                 else:
                     unmatched_count += 1
@@ -1685,7 +1743,7 @@ class MainWindow(QMainWindow):
 
     def load_panels_from_csv(self, filepath: str, layout_id: int):
         try:
-            with open(filepath, newline="", encoding="utf-8") as csvfile:
+            with open(filepath, newline="", encoding="utf-8-sig") as csvfile:
                 reader = csv.DictReader(csvfile)
                 offset_x = 600.0
                 offset_y = -800.0
@@ -1698,14 +1756,36 @@ class MainWindow(QMainWindow):
                     panel_type = normalize_panel_category(row.get("Type", "normal"))
                     self.panel_types[panel_id] = panel_type
 
+                    from_left = int(row["from_left"]) if row.get("from_left") not in (None, "") else None
+                    from_right = int(row["from_right"]) if row.get("from_right") not in (None, "") else None
+                    row_index = int(row["row_index"]) if row.get("row_index") not in (None, "") else None
+
+                    custom_w = float(row["panel_width"]) if row.get("panel_width") not in (None, "") else None
+                    custom_h = float(row["panel_height"]) if row.get("panel_height") not in (None, "") else None
+
                     if layout_id == 0:
-                        panel = SolarPanelItem(panel_id, x, y, PANEL_WIDTH_ID2, PANEL_HEIGHT_ID2)
+                        pw = custom_w if custom_w is not None else PANEL_WIDTH_ID2
+                        ph = custom_h if custom_h is not None else PANEL_HEIGHT_ID2
+                        panel = SolarPanelItem(
+                            panel_id, x, y, pw, ph,
+                            from_left=from_left, from_right=from_right, row_index=row_index,
+                        )
                     elif layout_id == 1:
-                        panel = SolarPanelItem(panel_id, x, y, PANEL_WIDTH_ID1, PANEL_HEIGHT_ID1)
+                        pw = custom_w if custom_w is not None else PANEL_WIDTH_ID1
+                        ph = custom_h if custom_h is not None else PANEL_HEIGHT_ID1
+                        panel = SolarPanelItem(
+                            panel_id, x, y, pw, ph,
+                            from_left=from_left, from_right=from_right, row_index=row_index,
+                        )
                     elif layout_id == 2:
                         x_r = -y + offset_x
                         y_r = x + offset_y
-                        panel = SolarPanelItem(panel_id, x_r, y_r, PANEL_WIDTH_ID2, PANEL_HEIGHT_ID2)
+                        pw = custom_w if custom_w is not None else PANEL_WIDTH_ID2
+                        ph = custom_h if custom_h is not None else PANEL_HEIGHT_ID2
+                        panel = SolarPanelItem(
+                            panel_id, x_r, y_r, pw, ph,
+                            from_left=from_left, from_right=from_right, row_index=row_index,
+                        )
                     else:
                         continue
 
@@ -1741,8 +1821,6 @@ class MainWindow(QMainWindow):
         self.scene.clear()
         self.panel_items.clear()
         self.panel_types.clear()
-        self.manual_panel_overrides.clear()
-        self.debug_logged_anomalies.clear()
         self.last_jumped_panel_id = None
         self.jump_candidate_times = []
 
@@ -1757,10 +1835,6 @@ class MainWindow(QMainWindow):
                 self.load_panels_from_csv(PANEL_ID1_PATH, 1)
 
         self.setup_drone_marker()
-
-        if self.app_mode == "debug" and self.analysis_data is not None and self.simulation_data:
-            self._update_realtime_generated_map(self.frame_player.current_frame_idx)
-
         self._refresh_anomaly_summary_and_table()
         rect = self.scene.itemsBoundingRect()
         if rect.isNull() or rect.width() <= 0 or rect.height() <= 0:
@@ -1840,7 +1914,7 @@ def parse_cli_args() -> str:
         "--mode",
         choices=["release", "debug"],
         default=None,
-        help="起動モードを指定 (release: CSV配置図, debug: 物体追跡から配置図リアルタイム生成)",
+        help="起動モードを指定 (release: 既存CSV配置図, debug: 解析時に配置図CSV自動生成)",
     )
     parser.add_argument(
         "--debug",

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import bisect
+import csv
 import math
+from pathlib import Path
 from typing import Any
 
 
@@ -260,8 +262,41 @@ def map_anomalies_to_nearest_panels(
     return mappings
 
 
-def build_realtime_tracked_panels(
-    current_frame_idx: int,
+def _compute_rect_overlap(
+    ax: float,
+    ay: float,
+    aw: float,
+    ah: float,
+    bx: float,
+    by: float,
+    bw: float,
+    bh: float,
+) -> tuple[float, float]:
+    """
+    2つの中心座標・幅・高さ矩形の (IoU, 小さい方に対する重なり率 IoMin) を返す。
+    """
+    ax1, ax2 = ax - aw * 0.5, ax + aw * 0.5
+    ay1, ay2 = ay - ah * 0.5, ay + ah * 0.5
+    bx1, bx2 = bx - bw * 0.5, bx + bw * 0.5
+    by1, by2 = by - bh * 0.5, by + bh * 0.5
+
+    inter_w = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    inter_h = max(0.0, min(ay2, by2) - max(ay1, by1))
+    inter_area = inter_w * inter_h
+    if inter_area <= 0.0:
+        return 0.0, 0.0
+
+    area_a = max(1e-6, aw * ah)
+    area_b = max(1e-6, bw * bh)
+    union_area = max(1e-6, area_a + area_b - inter_area)
+    min_area = max(1e-6, min(area_a, area_b))
+
+    iou = inter_area / union_area
+    iomin = inter_area / min_area
+    return iou, iomin
+
+
+def generate_panel_layout_csv(
     analysis_data: dict[str, Any] | None,
     sim_by_frame: dict[int, tuple[float, float]],
     sim_times: list[float],
@@ -269,18 +304,26 @@ def build_realtime_tracked_panels(
     drone_width: float,
     drone_height: float,
     anomaly_labels: set[str],
-) -> list[dict[str, Any]]:
+    output_csv_path: Path,
+    overlap_iou_thresh: float = 0.35,
+    overlap_iomin_thresh: float = 0.50,
+) -> tuple[list[dict[str, Any]], int]:
     """
-    [Debugモード用]
-    フレーム 0 から current_frame_idx までに物体追跡で検出された全トラックについて、
-    配置図上にリアルタイム生成するためのパネル座標・サイズ・自動チェックカテゴリを算出する。
+    [Debugモード用: 動画解析完了時に実行]
+    全フレームの物体追跡結果から配置図パネル群を生成し、
+    1. パネル範囲が大きくかぶっている重複パネルを除外（IoU / IoMin 判定）
+    2. 行（段）ごとに左から何枚目・右から何枚目かを採番してIDに付与
+    3. 異常判定されたパネルのカテゴリ（Type）を記録してCSVへ保存する。
+
+    Returns:
+        (生成された有効パネル辞書のリスト, 重複により除外されたパネル数)
     """
     if analysis_data is None or not sim_data:
-        return []
+        return [], 0
 
     frames: list[list[dict[str, Any]]] = analysis_data.get("frames", [])
-    if not frames or current_frame_idx < 0:
-        return []
+    if not frames:
+        return [], 0
 
     meta = analysis_data.get("video_meta", {})
     fps = float(meta.get("fps", 30.0)) or 30.0
@@ -291,13 +334,10 @@ def build_realtime_tracked_panels(
     norm_anomaly_set = {normalize_panel_category(lbl) for lbl in anomaly_labels}
     norm_anomaly_set.discard("normal")
 
-    end_idx = min(int(current_frame_idx), len(frames) - 1)
-
-    # tid -> 観測情報（最も画角中央に近いフレームの生の投影矩形を代表位置として採用）
+    # 1. 全フレームからトラックごとの代表位置（最も画角中央に近い生の投影矩形）と観測情報を収集
     tracked_states: dict[int, dict[str, Any]] = {}
 
-    for f_idx in range(end_idx + 1):
-        snaps = frames[f_idx]
+    for f_idx, snaps in enumerate(frames):
         if not snaps:
             continue
         drone_xy = _lookup_drone_xy(f_idx, fps, sim_by_frame, sim_times, sim_data)
@@ -338,13 +378,12 @@ def build_realtime_tracked_panels(
                     "height": max(1.0, wh),
                     "best_center_dist": center_dist,
                     "best_frame": f_idx,
-                    "first_frame": f_idx,
-                    "last_frame": f_idx,
+                    "sample_count": 1,
                     "latest_anomaly_cat": snap_cat if snap_cat in norm_anomaly_set else None,
                     "latest_anomaly_raw": str(snap_lbl_raw) if snap_cat in norm_anomaly_set else None,
                 }
             else:
-                state["last_frame"] = f_idx
+                state["sample_count"] += 1
                 if center_dist < state["best_center_dist"]:
                     state["center_x"] = wx
                     state["center_y"] = wy
@@ -356,12 +395,10 @@ def build_realtime_tracked_panels(
                     state["latest_anomaly_cat"] = snap_cat
                     state["latest_anomaly_raw"] = str(snap_lbl_raw)
 
-    generated_panels: list[dict[str, Any]] = []
-    for tid in sorted(tracked_states.keys()):
-        st = tracked_states[tid]
+    # 2. 各トラックの診断カテゴリを確定
+    candidates: list[dict[str, Any]] = []
+    for tid, st in tracked_states.items():
         tinfo = tracks.get(str(tid), {})
-
-        # 自動チェック用カテゴリ決定（確定異常 > 多数決異常 > フレーム内異常 > 正常）
         category = "normal"
         raw_label = "normal"
         is_confirmed = False
@@ -380,9 +417,7 @@ def build_realtime_tracked_panels(
             category = st["latest_anomaly_cat"]
             raw_label = st["latest_anomaly_raw"] or category
 
-        panel_id = f"TRK_{tid:04d}"
-        generated_panels.append({
-            "panel_id": panel_id,
+        candidates.append({
             "track_id": tid,
             "center_x": st["center_x"],
             "center_y": st["center_y"],
@@ -390,10 +425,161 @@ def build_realtime_tracked_panels(
             "height": st["height"],
             "category": category,
             "raw_label": raw_label,
-            "best_frame": int(st["best_frame"]),
-            "first_frame": int(st["first_frame"]),
-            "last_frame": int(st["last_frame"]),
             "confirmed": is_confirmed,
+            "best_frame": int(st["best_frame"]),
+            "sample_count": int(st["sample_count"]),
+            "best_center_dist": float(st["best_center_dist"]),
         })
 
-    return generated_panels
+    # 3. パネル範囲が大きくかぶっている場合の重複除外（NMS）
+    #    優先順位: 確定異常 > 未確定異常 > 観測フレーム数が多い > 画角中央に近い
+    candidates.sort(
+        key=lambda c: (
+            1 if c["confirmed"] else 0,
+            1 if c["category"] != "normal" else 0,
+            c["sample_count"],
+            -c["best_center_dist"],
+        ),
+        reverse=True,
+    )
+
+    filtered: list[dict[str, Any]] = []
+    excluded_count = 0
+    for cand in candidates:
+        overlapped_target: dict[str, Any] | None = None
+        for kept in filtered:
+            iou, iomin = _compute_rect_overlap(
+                cand["center_x"],
+                cand["center_y"],
+                cand["width"],
+                cand["height"],
+                kept["center_x"],
+                kept["center_y"],
+                kept["width"],
+                kept["height"],
+            )
+            if iou >= overlap_iou_thresh or iomin >= overlap_iomin_thresh:
+                overlapped_target = kept
+                break
+
+        if overlapped_target is not None:
+            excluded_count += 1
+            # 除外側に異常判定があり、残す側が正常の場合は異常見逃しを防ぐため引き継ぐ
+            if overlapped_target["category"] == "normal" and cand["category"] != "normal":
+                overlapped_target["category"] = cand["category"]
+                overlapped_target["raw_label"] = cand["raw_label"]
+                overlapped_target["confirmed"] = cand["confirmed"]
+            continue
+
+        filtered.append(cand)
+
+    if not filtered:
+        output_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_csv_path, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=[
+                    "Final_ID",
+                    "x_coord",
+                    "y_coord",
+                    "Type",
+                    "panel_width",
+                    "panel_height",
+                    "row_index",
+                    "from_left",
+                    "from_right",
+                    "position_from_left",
+                    "position_from_right",
+                    "track_id",
+                    "best_frame",
+                ],
+            )
+            writer.writeheader()
+        return [], excluded_count
+
+    # 4. 段（行）ごとにグルーピングし、「左から何枚目」「右から何枚目」を採番してID付与
+    avg_h = sum(p["height"] for p in filtered) / len(filtered)
+    row_y_thresh = max(avg_h * 0.65, 1.0)
+
+    # 配置図は Y軸上向きのため、Yが大きい順（画面の上段から下段）に並べる
+    by_y_desc = sorted(filtered, key=lambda p: p["center_y"], reverse=True)
+    rows_grouped: list[list[dict[str, Any]]] = []
+    row_y_means: list[float] = []
+
+    for panel in by_y_desc:
+        placed = False
+        for r_idx, r_mean in enumerate(row_y_means):
+            if abs(panel["center_y"] - r_mean) <= row_y_thresh:
+                rows_grouped[r_idx].append(panel)
+                row_y_means[r_idx] = sum(x["center_y"] for x in rows_grouped[r_idx]) / len(rows_grouped[r_idx])
+                placed = True
+                break
+        if not placed:
+            rows_grouped.append([panel])
+            row_y_means.append(panel["center_y"])
+
+    # 各行（段）を上から順に確定し、行内は左から右（X昇順）にソート
+    ordered_rows = [
+        group for _, group in sorted(zip(row_y_means, rows_grouped), key=lambda pair: pair[0], reverse=True)
+    ]
+
+    final_records: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+
+    for r_num, row_panels in enumerate(ordered_rows, start=1):
+        row_panels.sort(key=lambda p: p["center_x"])
+        total_in_row = len(row_panels)
+        for idx_in_row, p in enumerate(row_panels):
+            from_left = idx_in_row + 1
+            from_right = total_in_row - idx_in_row
+
+            base_id = f"R{r_num:02d}_L{from_left:02d}_R{from_right:02d}"
+            final_id = base_id
+            suffix = 2
+            while final_id in used_ids:
+                final_id = f"{base_id}_{suffix}"
+                suffix += 1
+            used_ids.add(final_id)
+
+            final_records.append({
+                "Final_ID": final_id,
+                "x_coord": round(float(p["center_x"]), 2),
+                "y_coord": round(float(p["center_y"]), 2),
+                "Type": normalize_panel_category(p["category"]),
+                "panel_width": round(float(p["width"]), 2),
+                "panel_height": round(float(p["height"]), 2),
+                "row_index": r_num,
+                "from_left": from_left,
+                "from_right": from_right,
+                "position_from_left": f"左から{from_left}枚目",
+                "position_from_right": f"右から{from_right}枚目",
+                "track_id": int(p["track_id"]),
+                "best_frame": int(p["best_frame"]),
+                "raw_label": p["raw_label"],
+                "confirmed": bool(p["confirmed"]),
+            })
+
+    # 5. プロジェクトフォルダへ配置図CSVを書き出し
+    output_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "Final_ID",
+        "x_coord",
+        "y_coord",
+        "Type",
+        "panel_width",
+        "panel_height",
+        "row_index",
+        "from_left",
+        "from_right",
+        "position_from_left",
+        "position_from_right",
+        "track_id",
+        "best_frame",
+    ]
+    with open(output_csv_path, mode="w", newline="", encoding="utf-8") as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        writer.writeheader()
+        for rec in final_records:
+            writer.writerow({k: rec[k] for k in fieldnames})
+
+    return final_records, excluded_count
