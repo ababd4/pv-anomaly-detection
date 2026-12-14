@@ -273,11 +273,12 @@ class SolarPanelView(QGraphicsView):
         center_y: float,
         drone_scene_width: float,
         target_view_height_px: float,
-        aligned_rotation_deg: int = 90,
+        aligned_rotation_deg: int = 270,
     ) -> None:
         """
-        右側の配置図を左側の映像と同じ向き（デフォルト90°時計回り回転）に合わせ、
+        右側の配置図を左側の映像と同じ向きに合わせ、
         映像範囲の縦幅（シーン上の drone_scene_width）が映像ビューアの縦幅と一致する倍率でズームして追従する。
+        ※ scale(s, -s) でY軸反転済みのため、画面上の時計回り90°回転は rotate(270) (-90°) となる。
         """
         if drone_scene_width <= 0 or target_view_height_px <= 0:
             return
@@ -298,8 +299,8 @@ class PanelSignals(QObject):
 class SolarPanelItem(QGraphicsRectItem):
     """
     クリック可能なソーラーパネル用の四角形
-    - 左クリック: 異常種別の切り替え
-    - 右クリック: 該当パネルが映る動画・ドローン位置へジャンプ
+- 左クリック: 異常種別の切り替え
+- 右クリック: 該当パネルが映る動画・ドローン位置へジャンプ
     """
 
     TYPE_BRUSHES = {
@@ -1129,7 +1130,8 @@ class MainWindow(QMainWindow):
 
     def apply_detected_anomalies_to_map(self):
         """
-        動画上の異常検出位置と位置推定矩形内の位置から、最も近い配置図上のパネルを異常へ自動変更する
+        動画上の生の検出座標とCSVのパネル座標を直接照合し、
+        トラックIDごとに最も最短距離となった配置図上のパネルを異常へ自動変更する
         """
         if self.analysis_data is None:
             self.add_log("解析データがないため、配置図への自動反映をスキップしました。")
@@ -1161,8 +1163,15 @@ class MainWindow(QMainWindow):
             item.set_panel_type("normal")
             self.panel_types[pid] = "normal"
 
+        # 同一パネルに複数IDが紐づいた場合は最短距離のものを優先して反映
+        best_by_panel: dict[str, dict[str, Any]] = {}
         for m in mappings:
-            pid = m["panel_id"]
+            pid = str(m["panel_id"])
+            prev = best_by_panel.get(pid)
+            if prev is None or float(m["distance"]) < float(prev["distance"]):
+                best_by_panel[pid] = m
+
+        for pid, m in best_by_panel.items():
             cat = m["category"]
             if pid in self.panel_items:
                 norm = self.panel_items[pid].set_panel_type(cat)
@@ -1191,12 +1200,15 @@ class MainWindow(QMainWindow):
             f"ホットスポット: {counts['hotspot']} | クラック: {counts['crack']}"
         )
 
-        # マッピング情報があればトラックIDと検出フレームも併記
+        # マッピング情報があれば最短距離のトラックIDと検出フレームも併記
         mapping_by_panel: dict[str, dict[str, Any]] = {}
         if self.project_state and self.project_state.anomaly_mappings:
             for m in self.project_state.anomaly_mappings:
                 pid = str(m.get("panel_id", ""))
-                if pid and pid not in mapping_by_panel:
+                if not pid:
+                    continue
+                prev = mapping_by_panel.get(pid)
+                if prev is None or float(m.get("distance", float("inf"))) < float(prev.get("distance", float("inf"))):
                     mapping_by_panel[pid] = m
 
         abnormal_panels = [
@@ -1241,7 +1253,7 @@ class MainWindow(QMainWindow):
             center_y=center_y,
             drone_scene_width=self.drone_width,
             target_view_height_px=target_h,
-            aligned_rotation_deg=90,
+            aligned_rotation_deg=270,
         )
 
     def _on_toggle_follow_drone(self, checked: bool):
@@ -1282,7 +1294,7 @@ class MainWindow(QMainWindow):
                 pos = self.drone_marker.pos()
                 self._apply_video_synced_view(pos.x(), pos.y())
             else:
-                self.view.current_rotation = 90
+                self.view.current_rotation = 270
                 rect = self.scene.itemsBoundingRect()
                 rect.adjust(-20, -20, 20, 20)
                 self.view.fit_rect_preserving_orientation(rect)

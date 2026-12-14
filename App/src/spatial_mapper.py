@@ -38,8 +38,8 @@ def project_video_box_to_map(
 
     ※ 配置図ビューは scale(1, -1) でY軸が上向き。
        従来のマッピングから反時計回りに90度回転させるため:
-       - 動画の右方向 (+du) -> 配置図の上方向 (+Y)
-       - 動画の下方向 (+dv) -> 配置図の右方向 (+X)
+- 動画の右方向 (+du) -> 配置図の上方向 (+Y)
+- 動画の下方向 (+dv) -> 配置図の右方向 (+X)
        へそれぞれマッピングする。
     """
     fw = max(float(frame_w), 1.0)
@@ -167,8 +167,8 @@ def map_anomalies_to_nearest_panels(
     anomaly_labels: set[str],
 ) -> list[dict[str, Any]]:
     """
-    異常と診断された各トラックについて、動画上のバウンディングボックス位置と
-    ドローン位置推定矩形から配置図上の推定座標を算出し、最も近い配置図上のパネルを特定する。
+    重み付けや加重平均などの補正を行わず、各フレームで検出された生の投影座標と
+    CSV由来のパネル座標を直接照合し、track_id ごとに最も最短距離となったパネルを特定する。
     """
     if analysis_data is None or not panel_items or not sim_data:
         return []
@@ -202,7 +202,9 @@ def map_anomalies_to_nearest_panels(
         return []
 
     target_tid_set = {t[0] for t in target_tracks}
-    track_samples: dict[int, list[tuple[float, float, float, int]]] = {tid: [] for tid in target_tid_set}
+
+    # tid -> (最短距離, パネルID, 検出X, 検出Y, フレーム番号)
+    best_match_by_tid: dict[int, tuple[float, str, float, float, int]] = {}
 
     for f_idx, snaps in enumerate(frames):
         if not snaps:
@@ -211,10 +213,12 @@ def map_anomalies_to_nearest_panels(
         if drone_xy is None:
             continue
         dx, dy = drone_xy
+
         for snap in snaps:
             tid = int(snap["track_id"])
-            if tid not in track_samples:
+            if tid not in target_tid_set:
                 continue
+
             wx, wy, _, _ = project_video_box_to_map(
                 x1=snap["x1"],
                 y1=snap["y1"],
@@ -227,43 +231,30 @@ def map_anomalies_to_nearest_panels(
                 drone_width=drone_width,
                 drone_height=drone_height,
             )
-            cx = (float(snap["x1"]) + float(snap["x2"])) * 0.5
-            cy = (float(snap["y1"]) + float(snap["y2"])) * 0.5
-            norm_r = math.hypot((cx / max(frame_w, 1.0)) - 0.5, (cy / max(frame_h, 1.0)) - 0.5)
-            # 画角中央に近いフレームほど歪みが少なく信頼度が高いため重み付け
-            weight = 1.0 / (1.0 + norm_r * 3.0)
-            track_samples[tid].append((wx, wy, weight, f_idx))
+
+            for pid, item in panel_items.items():
+                dist = math.hypot(float(item.center_x) - wx, float(item.center_y) - wy)
+                current_best = best_match_by_tid.get(tid)
+                if current_best is None or dist < current_best[0]:
+                    best_match_by_tid[tid] = (dist, pid, wx, wy, f_idx)
 
     mappings: list[dict[str, Any]] = []
     for tid, category, raw_label, is_confirmed in sorted(target_tracks, key=lambda x: x[0]):
-        samples = track_samples.get(tid, [])
-        if not samples:
+        best = best_match_by_tid.get(tid)
+        if best is None:
             continue
 
-        total_w = sum(s[2] for s in samples)
-        est_x = sum(s[0] * s[2] for s in samples) / max(total_w, 1e-9)
-        est_y = sum(s[1] * s[2] for s in samples) / max(total_w, 1e-9)
-        best_frame = max(samples, key=lambda s: s[2])[3]
-
-        nearest_pid: str | None = None
-        nearest_dist = float("inf")
-        for pid, item in panel_items.items():
-            dist = math.hypot(float(item.center_x) - est_x, float(item.center_y) - est_y)
-            if dist < nearest_dist:
-                nearest_dist = dist
-                nearest_pid = pid
-
-        if nearest_pid is not None:
-            mappings.append({
-                "track_id": tid,
-                "panel_id": nearest_pid,
-                "category": category,
-                "raw_label": raw_label,
-                "est_x": round(est_x, 2),
-                "est_y": round(est_y, 2),
-                "distance": round(nearest_dist, 2),
-                "best_frame": int(best_frame),
-                "confirmed": is_confirmed,
-            })
+        nearest_dist, nearest_pid, best_wx, best_wy, best_frame = best
+        mappings.append({
+            "track_id": tid,
+            "panel_id": nearest_pid,
+            "category": category,
+            "raw_label": raw_label,
+            "est_x": round(best_wx, 2),
+            "est_y": round(best_wy, 2),
+            "distance": round(nearest_dist, 2),
+            "best_frame": int(best_frame),
+            "confirmed": is_confirmed,
+        })
 
     return mappings
