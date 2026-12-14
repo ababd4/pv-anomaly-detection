@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-太陽光パネル異常分類：全データ学習（複製対応 × 正常異常比率 1:4, 1:6, 1:8, 1:10）
-→ two_stage(Stage1 300ep + Stage2 300ep)＆途中保存 → 12条件動画一括作成パイプライン
+太陽光パネル異常分類：全データ学習（複製対応 × cluster_disconnection/hotspot同数化 × 正常異常比率 1:4）
+→ two_stage(Stage1 300ep + Stage2 100ep)＆途中保存 → 12条件動画一括作成パイプライン
 
 主な機能:
-1. CSVの全データを学習に使用（8:2分割なし）＋少数クラスの自動複製（x1, x4, x8 等）
-2. 異常:正常のサンプリング比率（1:4, 1:6, 1:8, 1:10）ごとの比較学習
-3. two_stage 学習専用構成:
+1. CSVの全データを学習に使用（8:2分割なし）＋少数クラスの自動複製（x1, x4, x8）
+2. cluster_disconnection と hotspot のデータ数を同数に揃えて学習
+3. 異常:正常のサンプリング比率を 1:4 に固定して学習
+4. two_stage 学習専用構成:
   - Stage 1: 画像バックボーンのみ 300 epoch 学習＆マイルストーン途中保存
-  - Stage 2: 画像特徴固定 + 座標特徴融合ヘッド 300 epoch 学習＆マイルストーン途中保存
-4. 3種類のスコア条件 × 4種類の確定閾値（計12条件）での動画一括作成＆検出サマリー比較CSV出力:
+  - Stage 2: 画像特徴固定（CNN固定） + 座標特徴融合ヘッド 100 epoch 学習＆マイルストーン途中保存
+5. 3種類のスコア条件 × 4種類の確定閾値（計12条件）での動画一括作成＆検出サマリー比較CSV出力:
   - スコア条件: score > 0.7 のみ / score > 0.6 のみ / score >= 0.3 すべて
   - 異常確定閾値: 7, 10, 15, 20
-5. --test-run オプションによる実行前パス・GPU・学習1バッチ・動画数フレームの事前検証
+6. --test-run オプションによる実行前パス・GPU・データ割合表示・学習1バッチ・動画数フレームの事前検証
 """
 
 from __future__ import annotations
@@ -86,7 +87,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             str((SCRIPT_DIR / "../../video/ES_2026_2_2_forTest.mp4").resolve()),
         ],
         # 全結果（学習モデル・グラフ・動画・サマリー）の出力親フォルダ
-        "output_root": str((SCRIPT_DIR / "../outputs/overnight_experiment_v6_fulltrain").resolve()),
+        "output_root": str((SCRIPT_DIR / "../outputs/overnight_experiment_v6_balanced_r4").resolve()),
     },
     "data": {
         "image_column": "panel_image",
@@ -98,16 +99,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "hot": "hotspot",
         },
         "normal_label": "normal",
-        # 少数クラス（crackがデータに0件の場合は自動的に除外して学習）
+        # 少数クラス（4クラス分類）
         "minority_labels": ["cluster_disconnection", "hotspot", "crack"],
+        # データ数を同数に揃える対象クラス
+        "equalize_labels": ["cluster_disconnection", "hotspot"],
         "random_seed": 42,
     },
     "training": {
-        # 学習する複製倍率リスト
+        # 学習する複製倍率リスト（x1, x4, x8）
         "multipliers": [1, 4, 8],
-        # 異常:正常 のサンプリング比率リスト（4 -> 1:4, 6 -> 1:6, 8 -> 1:8, 10 -> 1:10）
-        "normal_to_anomaly_ratios": [4, 6, 8, 10],
-        # Stage 1・Stage 2 ともに途中保存するマイルストーンエポック（最大300epoch）
+        # 異常:正常 のサンプリング比率リスト（4 -> 1:4 のみ）
+        "normal_to_anomaly_ratios": [4],
+        # 途中保存するマイルストーンエポック
         "evaluation_epochs": [1, 5, 10, 25, 50, 100, 200, 300],
         # 実行する学習方式（two_stageのみ）
         "methods": ["two_stage"],
@@ -116,22 +119,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "num_workers": 4,
         "allow_normal_replacement": True,
         "weight_decay": 1e-4,
-        # two_stage 固有設定（Stage 1: 300ep, Stage 2: 300ep）
+        # two_stage 固有設定（Stage 1: 画像のみ300ep, Stage 2: CNN固定＋特徴量追加100ep）
         "two_stage_stage1_epochs": 300,
-        "two_stage_stage2_epochs": 300,
+        "two_stage_stage2_epochs": 100,
         "two_stage_stage1_lr": 1e-4,
         "two_stage_stage2_lr": 1e-3,
         "scheduler_patience": 15,
         "scheduler_factor": 0.5,
         "min_lr": 1e-7,
-        "resume": True,
+        # False: 過去の学習済み重みを使わず毎回最初から学習し直す（途中再開したい場合は True または --resume）
+        "resume": False,
         "resume_save_interval": 10,
     },
     "video_inference": {
         # 動画作成の対象にする倍率・比率・エポック
         "target_multipliers": [1, 4, 8],
-        "target_ratios": [4, 6, 8, 10],
-        "target_epochs": [100, 200, 300],
+        "target_ratios": [4],
+        "target_epochs": [100],
         # 3種類のスコア条件 × 4種類の確定閾値（7, 10, 15, 20）= 計12条件
         "conditions": [
             # --- 条件群A: score > 0.7 のみ ---
@@ -329,8 +333,33 @@ def replace_module(root: nn.Module, dotted_name: str, new_module: nn.Module) -> 
         setattr(parent, last, new_module)
 
 
+def print_class_distribution(
+    title: str,
+    labels_array: pd.Series | np.ndarray | list[str],
+    active_labels: list[str],
+    normal_label: str = "normal",
+) -> None:
+    """クラスごとの件数・割合(%)および正常:異常の比率を分かりやすく表示する"""
+    series = pd.Series(list(labels_array))
+    counts = series.value_counts().reindex(active_labels, fill_value=0)
+    total = int(counts.sum())
+
+    print(f"--- {title} (合計: {total:,}件) ---")
+    for lbl in active_labels:
+        cnt = int(counts[lbl])
+        pct = (cnt / total * 100.0) if total > 0 else 0.0
+        print(f"  {lbl:<24s}: {cnt:>7,d}件 ({pct:6.2f}%)")
+
+    normal_cnt = int(counts.get(normal_label, 0))
+    anomaly_cnt = total - normal_cnt
+    if anomaly_cnt > 0:
+        ratio_val = normal_cnt / anomaly_cnt
+        print(f"  [内訳まとめ] 異常合計={anomaly_cnt:,}件 ({anomaly_cnt/total*100:.2f}%) / "
+              f"正常={normal_cnt:,}件 ({normal_cnt/total*100:.2f}%) -> 異常:正常 = 1 : {ratio_val:.2f}")
+
+
 # =====================================================================
-# 3. データ読み込み・少数クラス複製（全データ学習用）
+# 3. データ読み込み・クラス数統一・少数クラス複製（全データ学習用）
 # =====================================================================
 
 def load_and_clean_csv(csv_path: Path, cfg: dict[str, Any]) -> pd.DataFrame:
@@ -378,6 +407,33 @@ def load_and_clean_csv(csv_path: Path, cfg: dict[str, Any]) -> pd.DataFrame:
         work = work[~bad_feat].copy()
 
     return work.reset_index(drop=True)
+
+
+def balance_pair_classes(
+    df: pd.DataFrame,
+    lbl_col: str,
+    equalize_labels: list[str],
+    seed: int = 42,
+) -> pd.DataFrame:
+    """指定されたクラス同士（例: cluster_disconnection と hotspot）のデータ数を同数に揃える"""
+    if not equalize_labels:
+        return df.copy().reset_index(drop=True)
+
+    counts = {lbl: int((df[lbl_col] == lbl).sum()) for lbl in equalize_labels}
+    valid_counts = {lbl: c for lbl, c in counts.items() if c > 0}
+    if len(valid_counts) <= 1:
+        return df.copy().reset_index(drop=True)
+
+    max_count = max(valid_counts.values())
+    parts = [df]
+    for idx, (lbl, cnt) in enumerate(valid_counts.items()):
+        if cnt < max_count:
+            need = max_count - cnt
+            cls_df = df.loc[df[lbl_col] == lbl]
+            sampled = cls_df.sample(n=need, replace=True, random_state=seed + idx)
+            parts.append(sampled)
+
+    return pd.concat(parts, ignore_index=True)
 
 
 def duplicate_minority_rows(
@@ -845,6 +901,18 @@ def train_two_stage_run(
         seed=int(data_cfg["random_seed"]) + ratio,
         allow_replacement=bool(tr_cfg["allow_normal_replacement"]),
     )
+
+    if test_run:
+        sampler.set_epoch(0)
+        sampled_indices = list(iter(sampler))
+        sampled_labels = train_df[lbl_col].iloc[sampled_indices].to_numpy()
+        print_class_distribution(
+            f"[TEST-RUN] {run_id} の 1 epoch あたり実サンプリング内訳（設定比率 1:{ratio}）",
+            sampled_labels,
+            labels,
+            normal_label=data_cfg["normal_label"],
+        )
+
     loader_kw = {"num_workers": num_workers, "pin_memory": use_amp}
     if num_workers > 0:
         loader_kw.update({"persistent_workers": True, "prefetch_factor": 2})
@@ -862,8 +930,16 @@ def train_two_stage_run(
     # =================================================================
     stage1_ckpt_path = run_dir / "stage1_best.pt"
     stage1_resume_path = run_dir / "stage1_resume.pt"
+    resume_file = run_dir / "stage2_resume.pt"
 
-    if tr_cfg.get("resume", True) and stage1_ckpt_path.is_file() and not test_run:
+    use_resume = bool(tr_cfg.get("resume", False)) and not test_run
+    if not use_resume and not test_run:
+        for old_file in (stage1_ckpt_path, stage1_resume_path, resume_file):
+            if old_file.exists():
+                old_file.unlink()
+        print(f"[{run_id}] resume=False のため、最初から新規学習を開始します。", flush=True)
+
+    if use_resume and stage1_ckpt_path.is_file():
         s1_data = torch.load(stage1_ckpt_path, map_location=device, weights_only=False)
         stage1_best_state = s1_data["stage1_model_state_dict"]
         image_core.load_state_dict(stage1_best_state)
@@ -887,7 +963,7 @@ def train_two_stage_run(
         s1_hist: list[dict[str, Any]] = []
         s1_start_epoch = 0
 
-        if tr_cfg.get("resume", True) and stage1_resume_path.is_file() and not test_run:
+        if use_resume and stage1_resume_path.is_file():
             ck1 = torch.load(stage1_resume_path, map_location=device, weights_only=False)
             image_core.load_state_dict(ck1["image_core"])
             opt1.load_state_dict(ck1["optimizer"])
@@ -977,7 +1053,7 @@ def train_two_stage_run(
         pd.DataFrame(s1_hist).to_csv(run_dir / "stage1_history.csv", index=False, encoding="utf-8-sig")
 
     # =================================================================
-    # Stage 2: 画像特徴固定 + 座標特徴融合ヘッド 300 epoch 学習＆途中保存
+    # Stage 2: 画像特徴固定（CNN固定） + 座標特徴融合ヘッド 100 epoch 学習＆途中保存
     # =================================================================
     for p in image_core.parameters():
         p.requires_grad = False
@@ -1004,8 +1080,7 @@ def train_two_stage_run(
     results_rows: list[dict[str, Any]] = []
     artifacts: list[SavedModelArtifact] = []
 
-    resume_file = run_dir / "stage2_resume.pt"
-    if tr_cfg.get("resume", True) and resume_file.is_file() and not test_run:
+    if use_resume and resume_file.is_file():
         ck = torch.load(resume_file, map_location=device, weights_only=False)
         model.load_state_dict(ck["model"])
         opt2.load_state_dict(ck["optimizer"])
@@ -1666,10 +1741,11 @@ def run_preflight_checks(cfg: dict[str, Any], device: torch.device) -> None:
 # =====================================================================
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="全データ学習(two_stage 300ep+300ep × 比率比較)＆12条件動画一括作成パイプライン")
+    parser = argparse.ArgumentParser(description="全データ学習(two_stage 300ep+100ep × 比率1:4)＆12条件動画一括作成パイプライン")
     parser.add_argument("--config", type=Path, default=None, help="外部JSON設定ファイル（省略時は内蔵DEFAULT_CONFIGを使用）")
     parser.add_argument("--write-config", type=Path, default=None, help="現在の設定をJSONファイルに書き出して終了")
-    parser.add_argument("--test-run", action="store_true", help="全パス確認＋1バッチ学習＋10フレーム動画出力のテストランを実行")
+    parser.add_argument("--test-run", action="store_true", help="全パス確認＋データ割合表示＋1バッチ学習＋10フレーム動画出力のテストランを実行")
+    parser.add_argument("--resume", action="store_true", help="前回の途中保存チェックポイントから学習を再開する（省略時は毎回最初から学習）")
     parser.add_argument("--skip-train", action="store_true", help="学習をスキップして既存モデルから動画作成のみ実行")
     parser.add_argument("--skip-video", action="store_true", help="動画作成をスキップして学習のみ実行")
     parser.add_argument("--device", default=None, help="GPUデバイス番号（例: 0）または cpu")
@@ -1683,6 +1759,9 @@ def main() -> None:
                 cfg[section].update(values)
             else:
                 cfg[section] = values
+
+    if args.resume:
+        cfg["training"]["resume"] = True
 
     if args.write_config is not None:
         args.write_config.parent.mkdir(parents=True, exist_ok=True)
@@ -1703,15 +1782,25 @@ def main() -> None:
     data_cfg = cfg["data"]
     lbl_col = data_cfg["label_column"]
     feat_cols = list(data_cfg["feature_columns"])
+    equalize_labels = list(data_cfg.get("equalize_labels", ["cluster_disconnection", "hotspot"]))
+    seed = int(data_cfg["random_seed"])
 
-    base_train_df = load_and_clean_csv(Path(cfg["paths"]["base_csv"]), cfg)
+    raw_base_df = load_and_clean_csv(Path(cfg["paths"]["base_csv"]), cfg)
     candidate_labels = [data_cfg["normal_label"], *data_cfg["minority_labels"]]
-    active_labels = [lbl for lbl in candidate_labels if (base_train_df[lbl_col] == lbl).sum() > 0]
+    active_labels = [lbl for lbl in candidate_labels if (raw_base_df[lbl_col] == lbl).sum() > 0]
     print(f"\n採用クラス一覧 ({len(active_labels)}クラス): {active_labels}")
-    print("全学習データ（x1基準）クラス内訳:")
-    print(base_train_df[lbl_col].value_counts().reindex(active_labels, fill_value=0).to_string())
+    print_class_distribution("元CSV（x1・同数化前）クラス内訳", raw_base_df[lbl_col], active_labels, data_cfg["normal_label"])
 
-    # スケーラーは複製前の全学習データでfit
+    # cluster_disconnection と hotspot のデータ数を同数に揃える
+    base_train_df = balance_pair_classes(raw_base_df, lbl_col, equalize_labels, seed=seed)
+    print_class_distribution(
+        f"x1基準データ（{equalize_labels} 同数化後）クラス内訳",
+        base_train_df[lbl_col],
+        active_labels,
+        data_cfg["normal_label"],
+    )
+
+    # スケーラーは全学習データでfit
     scaler = StandardScaler().fit(base_train_df[feat_cols].to_numpy(dtype=np.float32))
     scaler_info = {
         "feature_columns": feat_cols,
@@ -1719,7 +1808,7 @@ def main() -> None:
         "scale": scaler.scale_.tolist(),
     }
 
-    # 3. 倍率 × 正常異常比率ごとの two_stage 学習（Stage1 300ep + Stage2 300ep＆マイルストーン途中保存）
+    # 3. 倍率 × 正常異常比率ごとの two_stage 学習（Stage1 300ep + Stage2 100ep＆マイルストーン途中保存）
     tr_cfg = cfg["training"]
     multipliers = [int(m) for m in tr_cfg["multipliers"]]
     raw_ratios = tr_cfg.get("normal_to_anomaly_ratios") or [tr_cfg.get("normal_to_anomaly_ratio", 4)]
@@ -1735,6 +1824,7 @@ def main() -> None:
             prebuilt_path_str = prebuilt_map.get(f"x{mult}")
             if prebuilt_path_str:
                 mult_train_df = load_and_clean_csv(Path(prebuilt_path_str), cfg)
+                mult_train_df = balance_pair_classes(mult_train_df, lbl_col, equalize_labels, seed=seed + mult)
             else:
                 mult_train_df = duplicate_minority_rows(
                     base_train_df,
@@ -1747,7 +1837,12 @@ def main() -> None:
 
             for ratio in ratios:
                 print(f"\n{'='*80}\n[倍率 x{mult} | 異常:正常 = 1:{ratio}] 全データTrain件数={len(mult_train_df):,}")
-                print(mult_train_df[lbl_col].value_counts().reindex(active_labels, fill_value=0).to_string())
+                print_class_distribution(
+                    f"倍率 x{mult} 学習データプールのクラス割合",
+                    mult_train_df[lbl_col],
+                    active_labels,
+                    data_cfg["normal_label"],
+                )
                 print("=" * 80, flush=True)
 
                 for method in methods:
@@ -1835,7 +1930,7 @@ def main() -> None:
 
     if args.test_run:
         print("\n" + "=" * 80)
-        print("テストラン（--test-run）が正常に完了しました！すべてのパス・学習・動画出力に問題ありません。")
+        print("テストラン（--test-run）が正常に完了しました！すべてのパス・データ割合・学習・動画出力に問題ありません。")
         print("=" * 80)
     else:
         print("\n" + "=" * 80)
