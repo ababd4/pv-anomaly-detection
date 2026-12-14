@@ -8,7 +8,7 @@
   ],
   "annotation_dir": ".annotations",
   "auto_save": true,
-  "last_image_dir": "C:\\Lab\\pv-anomaly-detection\\finetuning\\datasets\\vertical\\classify\\v6\\val\\resource_images",
+  "last_image_dir": "C:\\Lab\\pv-anomaly-detection\\finetuning\\wip_datasets\\vertical_detect\\24",
   "model": {
     "path": "C:/Lab/pv-anomaly-detection/finetuning/models/vertical/detect/v2_242526_e300.pt",
     "confidence": 0.25,

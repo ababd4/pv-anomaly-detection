@@ -2037,7 +2037,7 @@ class DatasetBuilderTab(ttk.Frame):
         if self.csv_path_var.get().strip():
             p = Path(self.csv_path_var.get().strip())
             if p.is_file():
-                self.load_csv_file(p, silent=True)
+                self.after(150, lambda path=p: self.load_csv_file(path, silent=True))
 
     # -----------------------------------------------------------------
     # UI構築
@@ -3693,7 +3693,7 @@ class App:
 
         last = self.cfg.get("last_image_dir", "")
         if last and Path(last).is_dir():
-            self.open_folder(Path(last))
+            self.root.after(100, lambda p=Path(last): self.open_folder(p))
 
     def load_cfg(self):
         if self.cfg_path.is_file():
@@ -3950,25 +3950,37 @@ class App:
         return roots
 
     def open_folder(self, path=None):
-        path = Path(path or filedialog.askdirectory(title="画像フォルダ"))
-        if not str(path) or not path.is_dir():
+        selected = path or filedialog.askdirectory(title="画像フォルダ")
+        if not selected:
+            return
+        target_path = Path(selected)
+        if not target_path.is_dir():
             return
 
         self.save()
-        self.folder = path.resolve()
+        self.folder = target_path.resolve()
         if self.folder.name == "resource_image":
             crop_cfg = self.cfg.setdefault("crop_export", {})
             if str(crop_cfg.get("output_dir") or "").strip() in ("", "panel_crops"):
                 crop_cfg["output_dir"] = ".."
 
         excluded = self.excluded_roots()
-        self.images = sorted(
-            item.resolve()
-            for item in self.folder.rglob("*")
-            if item.is_file()
-            and item.suffix.lower() in IMG_EXT
-            and not any(item.resolve().is_relative_to(root) for root in excluded)
-        )
+        found_images = []
+        for root_dir, dirs, files in os.walk(self.folder):
+            root_path = Path(root_dir).resolve()
+            dirs[:] = [
+                d for d in dirs
+                if not any(
+                    (root_path / d) == ex or (root_path / d).is_relative_to(ex)
+                    for ex in excluded
+                )
+            ]
+            for fname in files:
+                p = root_path / fname
+                if p.suffix.lower() in IMG_EXT:
+                    found_images.append(p)
+
+        self.images = sorted(found_images)
 
         if not self.images:
             messagebox.showwarning("画像なし", "対応画像がありません")
