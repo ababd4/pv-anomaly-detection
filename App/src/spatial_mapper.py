@@ -258,3 +258,142 @@ def map_anomalies_to_nearest_panels(
         })
 
     return mappings
+
+
+def build_realtime_tracked_panels(
+    current_frame_idx: int,
+    analysis_data: dict[str, Any] | None,
+    sim_by_frame: dict[int, tuple[float, float]],
+    sim_times: list[float],
+    sim_data: list[dict[str, float]],
+    drone_width: float,
+    drone_height: float,
+    anomaly_labels: set[str],
+) -> list[dict[str, Any]]:
+    """
+    [Debugモード用]
+    フレーム 0 から current_frame_idx までに物体追跡で検出された全トラックについて、
+    配置図上にリアルタイム生成するためのパネル座標・サイズ・自動チェックカテゴリを算出する。
+    """
+    if analysis_data is None or not sim_data:
+        return []
+
+    frames: list[list[dict[str, Any]]] = analysis_data.get("frames", [])
+    if not frames or current_frame_idx < 0:
+        return []
+
+    meta = analysis_data.get("video_meta", {})
+    fps = float(meta.get("fps", 30.0)) or 30.0
+    frame_w = float(meta.get("width", 640))
+    frame_h = float(meta.get("height", 512))
+    tracks: dict[str, Any] = analysis_data.get("tracks", {})
+
+    norm_anomaly_set = {normalize_panel_category(lbl) for lbl in anomaly_labels}
+    norm_anomaly_set.discard("normal")
+
+    end_idx = min(int(current_frame_idx), len(frames) - 1)
+
+    # tid -> 観測情報（最も画角中央に近いフレームの生の投影矩形を代表位置として採用）
+    tracked_states: dict[int, dict[str, Any]] = {}
+
+    for f_idx in range(end_idx + 1):
+        snaps = frames[f_idx]
+        if not snaps:
+            continue
+        drone_xy = _lookup_drone_xy(f_idx, fps, sim_by_frame, sim_times, sim_data)
+        if drone_xy is None:
+            continue
+        dx, dy = drone_xy
+
+        for snap in snaps:
+            tid = int(snap["track_id"])
+            x1, y1, x2, y2 = float(snap["x1"]), float(snap["y1"]), float(snap["x2"]), float(snap["y2"])
+            wx, wy, ww, wh = project_video_box_to_map(
+                x1=x1,
+                y1=y1,
+                x2=x2,
+                y2=y2,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                drone_x=dx,
+                drone_y=dy,
+                drone_width=drone_width,
+                drone_height=drone_height,
+            )
+
+            cx = (x1 + x2) * 0.5
+            cy = (y1 + y2) * 0.5
+            center_dist = math.hypot((cx / max(frame_w, 1.0)) - 0.5, (cy / max(frame_h, 1.0)) - 0.5)
+
+            snap_lbl_raw = snap.get("snap_label")
+            snap_cat = normalize_panel_category(snap_lbl_raw) if snap_lbl_raw else "normal"
+
+            state = tracked_states.get(tid)
+            if state is None:
+                tracked_states[tid] = {
+                    "track_id": tid,
+                    "center_x": wx,
+                    "center_y": wy,
+                    "width": max(1.0, ww),
+                    "height": max(1.0, wh),
+                    "best_center_dist": center_dist,
+                    "best_frame": f_idx,
+                    "first_frame": f_idx,
+                    "last_frame": f_idx,
+                    "latest_anomaly_cat": snap_cat if snap_cat in norm_anomaly_set else None,
+                    "latest_anomaly_raw": str(snap_lbl_raw) if snap_cat in norm_anomaly_set else None,
+                }
+            else:
+                state["last_frame"] = f_idx
+                if center_dist < state["best_center_dist"]:
+                    state["center_x"] = wx
+                    state["center_y"] = wy
+                    state["width"] = max(1.0, ww)
+                    state["height"] = max(1.0, wh)
+                    state["best_center_dist"] = center_dist
+                    state["best_frame"] = f_idx
+                if snap_cat in norm_anomaly_set:
+                    state["latest_anomaly_cat"] = snap_cat
+                    state["latest_anomaly_raw"] = str(snap_lbl_raw)
+
+    generated_panels: list[dict[str, Any]] = []
+    for tid in sorted(tracked_states.keys()):
+        st = tracked_states[tid]
+        tinfo = tracks.get(str(tid), {})
+
+        # 自動チェック用カテゴリ決定（確定異常 > 多数決異常 > フレーム内異常 > 正常）
+        category = "normal"
+        raw_label = "normal"
+        is_confirmed = False
+
+        conf_lbl = tinfo.get("confirmed_label")
+        win_lbl = tinfo.get("winner_label")
+
+        if conf_lbl and normalize_panel_category(conf_lbl) in norm_anomaly_set:
+            category = normalize_panel_category(conf_lbl)
+            raw_label = str(conf_lbl)
+            is_confirmed = True
+        elif win_lbl and normalize_panel_category(win_lbl) in norm_anomaly_set:
+            category = normalize_panel_category(win_lbl)
+            raw_label = str(win_lbl)
+        elif st["latest_anomaly_cat"] is not None:
+            category = st["latest_anomaly_cat"]
+            raw_label = st["latest_anomaly_raw"] or category
+
+        panel_id = f"TRK_{tid:04d}"
+        generated_panels.append({
+            "panel_id": panel_id,
+            "track_id": tid,
+            "center_x": st["center_x"],
+            "center_y": st["center_y"],
+            "width": st["width"],
+            "height": st["height"],
+            "category": category,
+            "raw_label": raw_label,
+            "best_frame": int(st["best_frame"]),
+            "first_frame": int(st["first_frame"]),
+            "last_frame": int(st["last_frame"]),
+            "confirmed": is_confirmed,
+        })
+
+    return generated_panels
