@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import PySide6
-from PySide6.QtCore import QObject, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QRectF, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from anomaly_clip_exporter import export_anomaly_track_videos
 from config_manager import load_app_config, save_app_config
 from core.video import normalize_cls_label
 from frame_player import FrameSequenceWidget
@@ -63,7 +64,9 @@ from spatial_mapper import (
     generate_panel_layout_csv,
     get_live_frame_anomalies,
     map_anomalies_to_nearest_panels,
+    match_panel_on_video_frame,   # ← 追加
     normalize_panel_category,
+    project_map_box_to_video,     # ← 未追加ならこちらも追加
 )
 from worker import AnalysisProcessWorker, ExportVideoWorker, LocationProcessWorker
 
@@ -126,6 +129,50 @@ def format_seconds_mmss(sec: float) -> str:
     mins = int(sec // 60)
     rem = sec - mins * 60
     return f"{mins:02d}:{rem:05.2f}"
+
+
+# =====================================================================
+# Debugモード専用: 異常パネルID別動画出力ワーカー
+# =====================================================================
+class AnomalyTrackVideoWorker(QThread):
+    info_signal = Signal(str)
+    progress_signal = Signal(int, int, str)
+    finished_signal = Signal(list, str, float)
+    error_signal = Signal(str)
+
+    def __init__(
+        self,
+        video_path: str,
+        output_dir: str,
+        analysis_data: dict[str, Any],
+        anomaly_labels: set[str],
+        panel_id_by_track: dict[int, str],
+        debug_mode: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.video_path = video_path
+        self.output_dir = output_dir
+        self.analysis_data = analysis_data
+        self.anomaly_labels = anomaly_labels
+        self.panel_id_by_track = panel_id_by_track
+        self.debug_mode = debug_mode
+
+    def run(self):
+        try:
+            summary_rows, out_dir, elapsed = export_anomaly_track_videos(
+                video_path=self.video_path,
+                output_dir=self.output_dir,
+                analysis_data=self.analysis_data,
+                anomaly_labels=self.anomaly_labels,
+                panel_id_by_track=self.panel_id_by_track,
+                debug_mode=self.debug_mode,
+                progress_cb=lambda cur, tot, stage: self.progress_signal.emit(cur, tot, stage),
+                log_cb=lambda msg: self.info_signal.emit(msg),
+            )
+            self.finished_signal.emit(summary_rows, str(out_dir), elapsed)
+        except Exception as e:
+            self.error_signal.emit(str(e))
 
 
 # =====================================================================
@@ -216,7 +263,10 @@ class NewProjectDialog(QDialog):
 # =====================================================================
 class SolarPanelView(QGraphicsView):
     """
-    操作可能なソーラーパネル表示用ビュー（ズーム・ドラッグ移動・回転・Y軸反転保持フィット）
+    操作可能なソーラーパネル表示用ビュー（ズーム・即時ドラッグ移動・回転・Y軸反転保持フィット）
+    - 左クリック（パネル上）: 映像範囲・異常枠などのオーバーレイを透過して1回目からパネルクラスを変更
+    - 左ドラッグ（パネル以外）: 待ち時間なしですぐにドラッグ移動（パン）
+    - 右クリック（パネル上）: オーバーレイを透過して該当パネルへ映像ジャンプ
     """
 
     def __init__(self, scene, parent=None):
@@ -226,33 +276,67 @@ class SolarPanelView(QGraphicsView):
         self.setMinimumHeight(380)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setStyleSheet("background-color: #f8fafc; border: 1px solid #cbd5e1;")
+
         self.is_panning = False
         self.pan_start_pos = None
         self.current_rotation = 0
 
+    def _find_panel_at(self, view_pos) -> "SolarPanelItem | None":
+        # 映像範囲枠や異常オーバーレイの下にある SolarPanelItem を確実に取得する
+        for item in self.items(view_pos):
+            if isinstance(item, SolarPanelItem):
+                return item
+        return None
+
+    def cancel_interaction(self) -> None:
+        self.is_panning = False
+        self.pan_start_pos = None
+        self.setCursor(Qt.ArrowCursor)
+
     def mousePressEvent(self, event):
+        pos = event.position().toPoint()
         if event.button() == Qt.LeftButton:
-            item = self.itemAt(event.position().toPoint())
-            if item and isinstance(item, SolarPanelItem):
-                super().mousePressEvent(event)
-            else:
-                self.is_panning = True
-                self.pan_start_pos = event.position().toPoint()
-                self.setCursor(Qt.ClosedHandCursor)
+            panel = self._find_panel_at(pos)
+            if panel is not None:
+                panel.cycle_panel_type()
                 event.accept()
-        else:
+                return
+
+            self.is_panning = True
+            self.pan_start_pos = pos
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+
+        if event.button() == Qt.RightButton:
+            panel = self._find_panel_at(pos)
+            if panel is not None:
+                panel.trigger_right_click()
+                event.accept()
+                return
             super().mousePressEvent(event)
+            return
+
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        # 連続クリック時にQtが2回目をDoubleClickとして握りつぶさないようpress処理へ流す
+        if event.button() in (Qt.LeftButton, Qt.RightButton):
+            self.mousePressEvent(event)
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self.is_panning and self.pan_start_pos:
+        if self.is_panning and self.pan_start_pos is not None:
             current_pos = event.position().toPoint()
             delta = current_pos - self.pan_start_pos
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
             self.pan_start_pos = current_pos
             event.accept()
-        else:
-            super().mouseMoveEvent(event)
+            return
+
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.is_panning:
@@ -260,8 +344,13 @@ class SolarPanelView(QGraphicsView):
             self.pan_start_pos = None
             self.setCursor(Qt.ArrowCursor)
             event.accept()
-        else:
-            super().mouseReleaseEvent(event)
+            return
+
+        super().mouseReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self.cancel_interaction()
+        super().focusOutEvent(event)
 
     def wheelEvent(self, event):
         angle = event.angleDelta().y()
@@ -308,7 +397,6 @@ class SolarPanelView(QGraphicsView):
             self.rotate(self.current_rotation)
         self.centerOn(center_x, center_y)
 
-
 class PanelSignals(QObject):
     clicked = Signal(str, str)
     right_clicked = Signal(str, float, float)
@@ -317,8 +405,8 @@ class PanelSignals(QObject):
 class SolarPanelItem(QGraphicsRectItem):
     """
     クリック可能なソーラーパネル用の四角形
-- 左クリック: 異常種別の切り替え
-- 右クリック: 該当パネルが映る動画・ドローン位置へジャンプ
+    - 短押し左クリック: 異常種別の切り替え（SolarPanelView 経由で呼び出し）
+    - 右クリック: 該当パネルが映る動画・ドローン位置へジャンプ＆映像上ハイライト
     """
 
     TYPE_BRUSHES = {
@@ -338,6 +426,7 @@ class SolarPanelItem(QGraphicsRectItem):
         from_left: int | None = None,
         from_right: int | None = None,
         row_index: int | None = None,
+        track_id: int | None = None,
     ):
         super().__init__()
         self.signals = PanelSignals()
@@ -347,6 +436,7 @@ class SolarPanelItem(QGraphicsRectItem):
         self.from_left = from_left
         self.from_right = from_right
         self.row_index = row_index
+        self.track_id = track_id
         self.update_geometry(x, y, width, height)
 
         self.set_panel_type("normal")
@@ -380,20 +470,24 @@ class SolarPanelItem(QGraphicsRectItem):
         self.setToolTip(f"パネルID: {self.panel_id}{pos_info} ({CATEGORY_LABELS_JP.get(norm, norm)})")
         return norm
 
+    def cycle_panel_type(self) -> None:
+        cycle = ["normal", "cluster", "hotspot", "crack"]
+        next_idx = (cycle.index(self.panel_type) + 1) % len(cycle) if self.panel_type in cycle else 0
+        self.set_panel_type(cycle[next_idx])
+        self.signals.clicked.emit(self.panel_id, self.panel_type)
+
+    def trigger_right_click(self) -> None:
+        self.signals.right_clicked.emit(self.panel_id, self.center_x, self.center_y)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            cycle = ["normal", "cluster", "hotspot", "crack"]
-            next_idx = (cycle.index(self.panel_type) + 1) % len(cycle) if self.panel_type in cycle else 0
-            self.set_panel_type(cycle[next_idx])
-            self.signals.clicked.emit(self.panel_id, self.panel_type)
+            self.cycle_panel_type()
             event.accept()
             return
-
         if event.button() == Qt.RightButton:
-            self.signals.right_clicked.emit(self.panel_id, self.center_x, self.center_y)
+            self.trigger_right_click()
             event.accept()
             return
-
         super().mousePressEvent(event)
 
 
@@ -446,6 +540,7 @@ class MainWindow(QMainWindow):
 
         self.panel_types: dict[str, str] = {}
         self.panel_items: dict[str, SolarPanelItem] = {}
+        self.panel_track_ids: dict[str, int] = {}
 
         self.simulation_data: list[dict[str, float]] = []
         self.sim_times: list[float] = []
@@ -457,10 +552,18 @@ class MainWindow(QMainWindow):
         self.follow_drone_enabled: bool = False
         self.sync_video_view_enabled: bool = False
 
-        # 右クリック連続ジャンプ用の状態管理
+        # 右クリック連続ジャンプ・映像上ハイライト用の状態管理（出力動画には影響させない）
         self.last_jumped_panel_id: str | None = None
         self.jump_candidate_times: list[dict[str, Any]] = []
         self.jump_candidate_index: int = 0
+        self.highlighted_panel_id: str | None = None
+        self.highlighted_panel_track_id: int | None = None
+        self.highlighted_panel_geom: tuple[float, float, float, float] | None = None
+        self._highlight_locked_track_id: int | None = None
+        self._highlight_lock_last_frame: int | None = None
+        self._highlight_locked_badge: str = ""
+        self._last_highlight_info: dict[str, Any] | None = None
+        self._warned_missing_highlight_api: bool = False
 
     def create_layout(self):
         self.root_layout = QVBoxLayout()
@@ -822,6 +925,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Left), self, activated=lambda: self.frame_player.step_backward(1))
         QShortcut(QKeySequence(Qt.Key_Right), self, activated=lambda: self.frame_player.step_forward(1))
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.frame_player.toggle_play_pause)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._clear_video_panel_highlight)
 
     # -----------------------------------------------------------------
     # Debugモード専用: 自動配置図パラメータ管理
@@ -1142,7 +1246,6 @@ class MainWindow(QMainWindow):
         self.frame_player.set_analysis_data(self.analysis_data, self.app_config)
 
         if self.app_mode == "debug":
-            # Debugモード時は解析完了時に必ず配置図CSVを生成・保存し、現在選択中の表示モードへ反映する
             self._generate_and_save_auto_layout_csv(display_after=self.use_auto_generated_layout)
             if not self.use_auto_generated_layout:
                 self.apply_detected_anomalies_to_map()
@@ -1244,10 +1347,13 @@ class MainWindow(QMainWindow):
         """
         if self.app_mode != "debug":
             return
+        self.view.cancel_interaction()
+        self._clear_video_panel_highlight()
         self._clear_live_anomaly_items()
         self.scene.clear()
         self.panel_items.clear()
         self.panel_types.clear()
+        self.panel_track_ids.clear()
         self.last_jumped_panel_id = None
         self.jump_candidate_times = []
 
@@ -1265,7 +1371,7 @@ class MainWindow(QMainWindow):
         self.view.fit_rect_preserving_orientation(rect)
 
     # -----------------------------------------------------------------
-    # 出力ボタン
+    # 出力ボタン（debug時のみ異常パネルID別動画も保存）
     # -----------------------------------------------------------------
     def export_results(self):
         if self.project_state is None:
@@ -1306,6 +1412,12 @@ class MainWindow(QMainWindow):
         self.export_worker.start()
 
     def _on_export_finished(self, export_dir: Path, csv_out: Path, pdf_out: Path, mp4_out: Path, elapsed_sec: float):
+        self.add_log(f"動画書き出しが完了しました（処理時間: {elapsed_sec:.1f}秒）")
+
+        if self.app_mode == "debug" and self.analysis_data is not None and self.project_state is not None:
+            self._start_anomaly_track_video_export(export_dir, csv_out, pdf_out, mp4_out, elapsed_sec)
+            return
+
         self.progress_bar.setValue(100)
         self.lbl_progress_stage.setText("出力完了")
         self._set_controls_enabled(True)
@@ -1320,6 +1432,110 @@ class MainWindow(QMainWindow):
             f"以下のフォルダに CSV・PDF・動画を出力しました:\n{export_dir}",
         )
 
+    def _build_panel_id_by_track_map(self) -> dict[int, str]:
+        mapping: dict[int, str] = {}
+        for pid, tid in self.panel_track_ids.items():
+            mapping[int(tid)] = str(pid)
+        if self.project_state and self.project_state.anomaly_mappings:
+            for m in self.project_state.anomaly_mappings:
+                tid = m.get("track_id")
+                pid = m.get("panel_id")
+                if tid is not None and pid:
+                    mapping.setdefault(int(tid), str(pid))
+        return mapping
+
+    def _start_anomaly_track_video_export(
+        self,
+        export_dir: Path,
+        csv_out: Path,
+        pdf_out: Path,
+        mp4_out: Path,
+        main_video_sec: float,
+    ) -> None:
+        if self.app_mode != "debug" or self.project_state is None or self.analysis_data is None:
+            return
+
+        clips_dir = export_dir / "anomaly_tracks_by_id"
+        anomaly_labels = {
+            normalize_cls_label(lbl)
+            for lbl in self.app_config.get("voting", {}).get(
+                "anomaly_labels", ["cluster_disconnection", "hotspot", "crack"]
+            )
+        }
+        panel_id_by_track = self._build_panel_id_by_track_map()
+
+        self.lbl_progress_stage.setText("異常ID別動画出力中...")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+
+        self.anomaly_clip_worker = AnomalyTrackVideoWorker(
+            video_path=self.project_state.video_path,
+            output_dir=str(clips_dir),
+            analysis_data=self.analysis_data,
+            anomaly_labels=anomaly_labels,
+            panel_id_by_track=panel_id_by_track,
+            debug_mode=True,
+        )
+        self.anomaly_clip_worker.info_signal.connect(self.add_log)
+        self.anomaly_clip_worker.progress_signal.connect(self._on_worker_progress)
+        self.anomaly_clip_worker.finished_signal.connect(
+            lambda rows, out_dir, clip_sec: self._on_anomaly_clips_finished(
+                export_dir, csv_out, pdf_out, mp4_out, Path(out_dir), rows, main_video_sec, clip_sec
+            )
+        )
+        self.anomaly_clip_worker.error_signal.connect(
+            lambda err: self._on_anomaly_clips_error(export_dir, csv_out, pdf_out, mp4_out, err)
+        )
+        self.anomaly_clip_worker.start()
+
+    def _on_anomaly_clips_finished(
+        self,
+        export_dir: Path,
+        csv_out: Path,
+        pdf_out: Path,
+        mp4_out: Path,
+        clips_dir: Path,
+        summary_rows: list[dict[str, Any]],
+        main_video_sec: float,
+        clip_sec: float,
+    ) -> None:
+        self.progress_bar.setValue(100)
+        self.lbl_progress_stage.setText("出力完了")
+        self._set_controls_enabled(True)
+        self.add_log(
+            f"すべての出力が完了しました（全体動画: {main_video_sec:.1f}秒 / 異常ID別動画: {clip_sec:.1f}秒）"
+        )
+        self.add_log(f"  フォルダ: {export_dir}")
+        self.add_log(f"  - CSV : {csv_out.name}")
+        self.add_log(f"  - PDF : {pdf_out.name}")
+        self.add_log(f"  - 動画: {mp4_out.name}")
+        self.add_log(f"  - 異常ID別動画: {clips_dir.name}/ ({len(summary_rows)}本 + summary.csv)")
+        QMessageBox.information(
+            self,
+            "出力完了",
+            f"以下のフォルダに CSV・PDF・動画・異常ID別動画を出力しました:\n{export_dir}\n\n"
+            f"異常ID別動画: {len(summary_rows)}本 ({clips_dir.name}/)",
+        )
+
+    def _on_anomaly_clips_error(
+        self,
+        export_dir: Path,
+        csv_out: Path,
+        pdf_out: Path,
+        mp4_out: Path,
+        err_msg: str,
+    ) -> None:
+        self.progress_bar.setValue(100)
+        self.lbl_progress_stage.setText("出力完了（ID別動画エラー）")
+        self._set_controls_enabled(True)
+        self.add_log(f"異常ID別動画の出力中にエラーが発生しました: {err_msg}")
+        self.add_log(f"  出力済み: {csv_out.name}, {pdf_out.name}, {mp4_out.name} ({export_dir})")
+        QMessageBox.warning(
+            self,
+            "一部出力エラー",
+            f"CSV・PDF・全体動画は出力済みですが、異常ID別動画の出力に失敗しました:\n{err_msg}",
+        )
+
     def _write_panel_csv(self, csv_path: Path) -> None:
         csv_path.parent.mkdir(parents=True, exist_ok=True)
         has_lr_info = any(
@@ -1327,7 +1543,10 @@ class MainWindow(QMainWindow):
         )
         with open(csv_path, mode="w", newline="", encoding="utf-8") as csvfile:
             if has_lr_info:
-                fieldnames = ["Final_ID", "Type", "row_index", "from_left", "from_right", "position_from_left", "position_from_right"]
+                fieldnames = [
+                    "Final_ID", "Type", "row_index", "from_left", "from_right",
+                    "position_from_left", "position_from_right",
+                ]
                 writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
                 writer.writeheader()
                 for panel_id, panel_type in self.panel_types.items():
@@ -1385,7 +1604,7 @@ class MainWindow(QMainWindow):
                 item.setVisible(True)
 
     # -----------------------------------------------------------------
-    # 動画フレーム同期・配置図追従・リアルタイム異常範囲表示
+    # 動画フレーム同期・配置図追従・リアルタイム異常範囲・映像ハイライト表示
     # -----------------------------------------------------------------
     def _on_slider_moved(self, value: int):
         self.frame_player.pause()
@@ -1417,6 +1636,7 @@ class MainWindow(QMainWindow):
 
         drone_xy = self._get_drone_position_for_frame(frame_idx, time_s)
         if drone_xy is None:
+            self._update_video_panel_highlight(frame_idx, None, None)
             return
 
         dx, dy = drone_xy
@@ -1426,6 +1646,9 @@ class MainWindow(QMainWindow):
 
         # 右側の配置図上に「今このフレームで異常が出ている範囲」と「最短のパネル」をリアルタイム描画
         self._update_live_anomaly_regions_on_map(frame_idx, dx, dy)
+
+        # 左側の映像上に「右クリック選択中のパネル」をハイライト描画（出力動画には非反映）
+        self._update_video_panel_highlight(frame_idx, dx, dy)
 
         # 配置図の追従・映像同期モードに応じたカメラ制御
         if self.sync_video_view_enabled:
@@ -1449,6 +1672,188 @@ class MainWindow(QMainWindow):
             after_time = self.sim_times[idx]
             pt = self.simulation_data[idx - 1] if (time_s - before_time < after_time - time_s) else self.simulation_data[idx]
         return float(pt["x"]), float(pt["y"])
+
+    def _get_current_video_size(self) -> tuple[float, float]:
+        if self.analysis_data is not None:
+            meta = self.analysis_data.get("video_meta", {})
+            w = float(meta.get("width", 0) or 0)
+            h = float(meta.get("height", 0) or 0)
+            if w > 0 and h > 0:
+                return w, h
+        if self.project_state is not None and self.project_state.video_meta:
+            w = float(self.project_state.video_meta.get("width", 0) or 0)
+            h = float(self.project_state.video_meta.get("height", 0) or 0)
+            if w > 0 and h > 0:
+                return w, h
+        return 640.0, 512.0
+
+    def _resolve_track_id_for_panel(self, panel_id: str) -> int | None:
+        item = self.panel_items.get(panel_id)
+        if item is not None and item.track_id is not None:
+            return int(item.track_id)
+        if panel_id in self.panel_track_ids:
+            return int(self.panel_track_ids[panel_id])
+        if self.project_state and self.project_state.anomaly_mappings:
+            candidates = [
+                m for m in self.project_state.anomaly_mappings
+                if str(m.get("panel_id", "")) == panel_id and m.get("track_id") is not None
+            ]
+            if candidates:
+                best = min(candidates, key=lambda m: float(m.get("distance", float("inf"))))
+                return int(best["track_id"])
+        return None
+
+    def _clear_video_panel_highlight(self) -> None:
+        self.highlighted_panel_id = None
+        self.highlighted_panel_track_id = None
+        self.highlighted_panel_geom = None
+        self._highlight_locked_track_id = None
+        self._highlight_lock_last_frame = None
+        self._highlight_locked_badge = ""
+        self._last_highlight_info = None
+        if hasattr(self, "selected_panel_marker"):
+            try:
+                self.selected_panel_marker.setVisible(False)
+            except RuntimeError:
+                pass
+        if hasattr(self, "frame_player") and hasattr(self.frame_player, "clear_highlight_boxes"):
+            self.frame_player.clear_highlight_boxes()
+
+    def _update_video_panel_highlight(
+        self,
+        frame_idx: int,
+        drone_x: float | None,
+        drone_y: float | None,
+    ) -> None:
+        self._last_highlight_info = None
+        if not hasattr(self.frame_player, "set_highlight_boxes"):
+            return
+        if not self.highlighted_panel_id:
+            if hasattr(self, "frame_player") and hasattr(self.frame_player, "clear_highlight_boxes"):
+                self.frame_player.clear_highlight_boxes()
+            return
+
+        boxes: list[dict[str, Any]] = []
+        frames = self.analysis_data.get("frames", []) if self.analysis_data is not None else []
+        frame_snaps = frames[frame_idx] if 0 <= frame_idx < len(frames) else []
+
+        # 1. Debugの自動生成配置図モード時のみ、紐付き済み track_id を直接参照
+        if self.app_mode == "debug" and self.use_auto_generated_layout and self.highlighted_panel_track_id is not None:
+            for snap in frame_snaps:
+                if int(snap["track_id"]) == int(self.highlighted_panel_track_id):
+                    tid = int(snap["track_id"])
+                    boxes.append({
+                        "x1": float(snap["x1"]),
+                        "y1": float(snap["y1"]),
+                        "x2": float(snap["x2"]),
+                        "y2": float(snap["y2"]),
+                        "label": f"{self.highlighted_panel_id} (ID:{tid})",
+                        "color_hex": "#00e5ff",
+                        "source": "track",
+                    })
+                    self._last_highlight_info = {"source": "auto_track", "track_id": tid}
+                    break
+
+        # 2. 事前作成済み配置図で一度グリッド照合に成功した track_id は、連続再生・コマ送り中ロックして追従
+        if (
+            not boxes
+            and self._highlight_locked_track_id is not None
+            and self._highlight_lock_last_frame is not None
+            and abs(frame_idx - self._highlight_lock_last_frame) <= 15
+        ):
+            for snap in frame_snaps:
+                if int(snap["track_id"]) == int(self._highlight_locked_track_id):
+                    tid = int(snap["track_id"])
+                    self._highlight_lock_last_frame = frame_idx
+                    badge = f" [{self._highlight_locked_badge}]" if self._highlight_locked_badge else ""
+                    boxes.append({
+                        "x1": float(snap["x1"]),
+                        "y1": float(snap["y1"]),
+                        "x2": float(snap["x2"]),
+                        "y2": float(snap["y2"]),
+                        "label": f"{self.highlighted_panel_id}{badge} ID:{tid}",
+                        "color_hex": "#00e5ff",
+                        "source": "track",
+                    })
+                    self._last_highlight_info = {
+                        "source": "track_locked",
+                        "track_id": tid,
+                        "badge": self._highlight_locked_badge,
+                    }
+                    break
+
+        # 3. 事前作成済み配置図の行・列順（上から/下から・右から/左から）で映像内検出パネルと照合
+        if not boxes and drone_x is not None and drone_y is not None and self.analysis_data is not None:
+            fw, fh = self._get_current_video_size()
+            match = match_panel_on_video_frame(
+                target_panel_id=self.highlighted_panel_id,
+                panel_items=self.panel_items,
+                frame_idx=frame_idx,
+                analysis_data=self.analysis_data,
+                frame_w=fw,
+                frame_h=fh,
+                drone_x=drone_x,
+                drone_y=drone_y,
+                drone_width=self.drone_width,
+                drone_height=self.drone_height,
+            )
+            if match is not None:
+                self._last_highlight_info = match
+                if match["source"] == "grid_match" and match["track_id"] is not None:
+                    tid = int(match["track_id"])
+                    self._highlight_locked_track_id = tid
+                    self._highlight_lock_last_frame = frame_idx
+                    self._highlight_locked_badge = str(match["badge"])
+                    boxes.append({
+                        "x1": float(match["x1"]),
+                        "y1": float(match["y1"]),
+                        "x2": float(match["x2"]),
+                        "y2": float(match["y2"]),
+                        "label": f"{self.highlighted_panel_id} [{match['badge']}] ID:{tid}",
+                        "color_hex": "#00e5ff",
+                        "source": "track",       # 実線描画
+                    })
+                else:
+                    # 欠損スロット補間（YOLO未検出フレーム）
+                    boxes.append({
+                        "x1": float(match["x1"]),
+                        "y1": float(match["y1"]),
+                        "x2": float(match["x2"]),
+                        "y2": float(match["y2"]),
+                        "label": f"{self.highlighted_panel_id} [{match['badge']} 補間]",
+                        "color_hex": "#facc15",
+                        "source": "projected",   # 破線描画
+                    })
+
+        # 4. 未解析・検出ゼロ時のみ座標逆投影の破線枠へフォールバック
+        if not boxes and self.highlighted_panel_geom is not None and drone_x is not None and drone_y is not None:
+            wx, wy, ww, wh = self.highlighted_panel_geom
+            fw, fh = self._get_current_video_size()
+            x1, y1, x2, y2 = project_map_box_to_video(
+                world_x=wx,
+                world_y=wy,
+                world_w=ww,
+                world_h=wh,
+                frame_w=fw,
+                frame_h=fh,
+                drone_x=drone_x,
+                drone_y=drone_y,
+                drone_width=self.drone_width,
+                drone_height=self.drone_height,
+            )
+            if x2 > 0.0 and x1 < fw and y2 > 0.0 and y1 < fh:
+                boxes.append({
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "label": f"{self.highlighted_panel_id} (推定)",
+                    "color_hex": "#fb923c",
+                    "source": "projected",
+                })
+                self._last_highlight_info = {"source": "projected"}
+
+        self.frame_player.set_highlight_boxes(boxes)
 
     def _clear_live_anomaly_items(self):
         for item in self.live_anomaly_items:
@@ -1499,6 +1904,7 @@ class MainWindow(QMainWindow):
             rect_item.setBrush(QBrush(fill_color))
             rect_item.setPen(QPen(border_color, 2.5))
             rect_item.setZValue(2.5)
+            rect_item.setAcceptedMouseButtons(Qt.NoButton)
 
             nearest_txt = f" / 最短パネル: {nearest_pid} (距離: {nearest_dist})" if nearest_pid else ""
             rect_item.setToolTip(
@@ -1521,6 +1927,7 @@ class MainWindow(QMainWindow):
                 check_rect.setBrush(QBrush(QColor(6, 182, 212, 55)))
                 check_rect.setPen(QPen(QColor(8, 145, 178, 255), 3.0))
                 check_rect.setZValue(3.0)
+                check_rect.setAcceptedMouseButtons(Qt.NoButton)
                 check_rect.setToolTip(
                     f"検知枠の最短パネル: {nearest_pid} (対象ID:{reg['track_id']}, 距離:{nearest_dist})"
                 )
@@ -1768,6 +2175,7 @@ class MainWindow(QMainWindow):
         self.drone_marker.setBrush(Qt.NoBrush)
         self.drone_marker.setPen(QPen(QColor(220, 38, 38), 4))
         self.drone_marker.setZValue(2.0)
+        self.drone_marker.setAcceptedMouseButtons(Qt.NoButton)
         self.drone_marker.setVisible(False)
         self.scene.addItem(self.drone_marker)
 
@@ -1775,6 +2183,7 @@ class MainWindow(QMainWindow):
         self.selected_panel_marker.setBrush(Qt.NoBrush)
         self.selected_panel_marker.setPen(QPen(QColor(0, 200, 255), 3.5, Qt.DashLine))
         self.selected_panel_marker.setZValue(3.5)
+        self.selected_panel_marker.setAcceptedMouseButtons(Qt.NoButton)
         self.selected_panel_marker.setVisible(False)
         self.scene.addItem(self.selected_panel_marker)
 
@@ -1850,8 +2259,34 @@ class MainWindow(QMainWindow):
             )
             self.selected_panel_marker.setVisible(True)
 
+        # 右クリックごとにロックを解除してジャンプ先で新規グリッド照合させる
+        self._highlight_locked_track_id = None
+        self._highlight_lock_last_frame = None
+        self._highlight_locked_badge = ""
+        self._last_highlight_info = None
+
+        if item is not None:
+            self.highlighted_panel_id = panel_id
+            if self.app_mode == "debug" and self.use_auto_generated_layout:
+                self.highlighted_panel_track_id = self._resolve_track_id_for_panel(panel_id)
+            else:
+                # 事前作成済み配置図では常にグリッド順照合を優先
+                self.highlighted_panel_track_id = None
+            self.highlighted_panel_geom = (
+                float(item.center_x),
+                float(item.center_y),
+                float(item.panel_width),
+                float(item.panel_height),
+            )
+            if not hasattr(self.frame_player, "set_highlight_boxes") and not self._warned_missing_highlight_api:
+                self._warned_missing_highlight_api = True
+                self.add_log(
+                    "※ 映像上のパネルハイライト表示には frame_player.py への set_highlight_boxes() / clear_highlight_boxes() 追加が必要です。"
+                )
+
         if not self.simulation_data:
             self.view.centerOn(panel_x, panel_y)
+            self._update_video_panel_highlight(self.frame_player.current_frame_idx, None, None)
             self.add_log(f"パネルID: {panel_id} を選択しました（位置データ未読込のため配置図中央へ移動）。")
             return
 
@@ -1866,6 +2301,16 @@ class MainWindow(QMainWindow):
         self.frame_player.pause()
         self.frame_player.seek_time_s(target["t"], emit_signal=True)
 
+        # 同一フレーム上で別パネルを右クリックした場合にも確実に再照合する
+        if self._last_highlight_info is None:
+            cur_f = self.frame_player.current_frame_idx
+            cur_t = cur_f / max(self.frame_player.fps, 1e-6)
+            dxy = self._get_drone_position_for_frame(cur_f, cur_t)
+            if dxy is not None:
+                self._update_video_panel_highlight(cur_f, dxy[0], dxy[1])
+            else:
+                self._update_video_panel_highlight(cur_f, None, None)
+
         if not self.follow_drone_enabled and not self.sync_video_view_enabled:
             self.view.centerOn(panel_x, panel_y)
 
@@ -1875,6 +2320,27 @@ class MainWindow(QMainWindow):
             f"[ジャンプ] パネルID: {panel_id} ({status_txt}, {cand_info}) -> "
             f"時間: {target['t']:.2f}秒 (距離: {target['dist']:.1f})"
         )
+
+        hl = self._last_highlight_info
+        if hl is not None and hl.get("source") in ("grid_match", "grid_interp"):
+            edges = [
+                lbl
+                for flag, lbl in (
+                    (hl.get("top_edge_visible"), "上端"),
+                    (hl.get("bottom_edge_visible"), "下端"),
+                    (hl.get("left_edge_visible"), "左端"),
+                    (hl.get("right_edge_visible"), "右端"),
+                )
+                if flag
+            ]
+            edge_str = "/".join(edges) if edges else "なし(中央付近)"
+            mode_str = f"検出ID:{hl['track_id']}" if hl["source"] == "grid_match" else "欠損補間"
+            self.add_log(
+                f"  [照合] 配置図: 上{hl['map_row_from_top']}/下{hl['map_row_from_bottom']}行目 "
+                f"・左{hl['map_col_from_left']}/右{hl['map_col_from_right']}個目 (可視端: {edge_str}) "
+                f"-> 映像: 上{hl['vid_row_from_top']}行目/右{hl['vid_col_from_right']}個目 "
+                f"({mode_str}, 基準: {hl['row_anchor']}/{hl['col_anchor']})"
+            )
 
     def handle_panel_clicked_event(self, panel_id: str, new_type: str):
         self.panel_types[panel_id] = normalize_panel_category(new_type)
@@ -1978,6 +2444,8 @@ class MainWindow(QMainWindow):
                     from_left = int(row["from_left"]) if row.get("from_left") not in (None, "") else None
                     from_right = int(row["from_right"]) if row.get("from_right") not in (None, "") else None
                     row_index = int(row["row_index"]) if row.get("row_index") not in (None, "") else None
+                    raw_tid = row.get("track_id")
+                    track_id = int(float(raw_tid)) if raw_tid not in (None, "") else None
 
                     custom_w = float(row["panel_width"]) if row.get("panel_width") not in (None, "") else None
                     custom_h = float(row["panel_height"]) if row.get("panel_height") not in (None, "") else None
@@ -1987,14 +2455,14 @@ class MainWindow(QMainWindow):
                         ph = custom_h if custom_h is not None else PANEL_HEIGHT_ID2
                         panel = SolarPanelItem(
                             panel_id, x, y, pw, ph,
-                            from_left=from_left, from_right=from_right, row_index=row_index,
+                            from_left=from_left, from_right=from_right, row_index=row_index, track_id=track_id,
                         )
                     elif layout_id == 1:
                         pw = custom_w if custom_w is not None else PANEL_WIDTH_ID1
                         ph = custom_h if custom_h is not None else PANEL_HEIGHT_ID1
                         panel = SolarPanelItem(
                             panel_id, x, y, pw, ph,
-                            from_left=from_left, from_right=from_right, row_index=row_index,
+                            from_left=from_left, from_right=from_right, row_index=row_index, track_id=track_id,
                         )
                     elif layout_id == 2:
                         x_r = -y + offset_x
@@ -2003,7 +2471,7 @@ class MainWindow(QMainWindow):
                         ph = custom_h if custom_h is not None else PANEL_HEIGHT_ID2
                         panel = SolarPanelItem(
                             panel_id, x_r, y_r, pw, ph,
-                            from_left=from_left, from_right=from_right, row_index=row_index,
+                            from_left=from_left, from_right=from_right, row_index=row_index, track_id=track_id,
                         )
                     else:
                         continue
@@ -2013,6 +2481,8 @@ class MainWindow(QMainWindow):
                     panel.signals.right_clicked.connect(self.handle_panel_right_clicked_event)
                     self.scene.addItem(panel)
                     self.panel_items[panel_id] = panel
+                    if track_id is not None:
+                        self.panel_track_ids[panel_id] = track_id
 
         except FileNotFoundError:
             self.add_log(f"警告: 配置図CSVが見つかりませんでした ({filepath})")
@@ -2044,10 +2514,13 @@ class MainWindow(QMainWindow):
             ProjectManager.save_project_meta(self.project_state)
 
     def set_map(self, selected_text: str):
+        self.view.cancel_interaction()
+        self._clear_video_panel_highlight()
         self._clear_live_anomaly_items()
         self.scene.clear()
         self.panel_items.clear()
         self.panel_types.clear()
+        self.panel_track_ids.clear()
         self.last_jumped_panel_id = None
         self.jump_candidate_times = []
 

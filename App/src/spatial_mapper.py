@@ -5,6 +5,7 @@ import csv
 import math
 from pathlib import Path
 from typing import Any
+import statistics
 
 
 def normalize_panel_category(raw_type: str) -> str:
@@ -772,3 +773,636 @@ def generate_panel_layout_csv(
             writer.writerow({k: rec[k] for k in fieldnames})
 
     return final_records, stats
+
+def project_map_box_to_video(
+    world_x: float,
+    world_y: float,
+    world_w: float,
+    world_h: float,
+    frame_w: float,
+    frame_h: float,
+    drone_x: float,
+    drone_y: float,
+    drone_width: float,
+    drone_height: float,
+) -> tuple[float, float, float, float]:
+    """
+    project_video_box_to_map の逆変換。
+    配置図上のパネル矩形 (world_x, world_y, world_w, world_h) を、
+    動画フレーム内のピクセル座標 (x1, y1, x2, y2) へ変換する。
+    """
+    fw = max(float(frame_w), 1.0)
+    fh = max(float(frame_h), 1.0)
+    dw = float(drone_width) if abs(float(drone_width)) > 1e-6 else 1.0
+    dh = float(drone_height) if abs(float(drone_height)) > 1e-6 else 1.0
+
+    dv = (float(world_x) - float(drone_x)) / dw
+    du = (float(world_y) - float(drone_y)) / dh
+
+    cx = (du + 0.5) * fw
+    cy = (dv + 0.5) * fh
+    bw = (max(0.0, float(world_h)) / abs(dh)) * fw
+    bh = (max(0.0, float(world_w)) / abs(dw)) * fh
+
+    return cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5
+
+
+# =====================================================================
+# 事前作成済み配置図の行・列（上から/下から・右から/左から）による映像照合
+# =====================================================================
+def _rect_visible_ratio(
+    x1: float, y1: float, x2: float, y2: float, fw: float, fh: float
+) -> float:
+    bw = max(0.0, x2 - x1)
+    bh = max(0.0, y2 - y1)
+    area = bw * bh
+    if area <= 1e-6:
+        return 0.0
+    ix1 = max(0.0, x1)
+    iy1 = max(0.0, y1)
+    ix2 = min(fw, x2)
+    iy2 = min(fh, y2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    return inter / area
+
+
+def _is_panel_in_view(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    fw: float,
+    fh: float,
+    min_vis_ratio: float = 0.40,
+) -> bool:
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    if 0.0 <= cx <= fw and 0.0 <= cy <= fh:
+        return True
+    return _rect_visible_ratio(x1, y1, x2, y2, fw, fh) >= min_vis_ratio
+
+
+def _estimate_deskew_angle_rad(points: list[tuple[float, float]]) -> float:
+    if len(points) < 4:
+        return 0.0
+    angles: list[float] = []
+    half_pi = math.pi * 0.5
+    quarter_pi = math.pi * 0.25
+
+    for i, (px, py) in enumerate(points):
+        dists: list[tuple[float, float, float]] = []
+        for j, (qx, qy) in enumerate(points):
+            if i == j:
+                continue
+            dx = qx - px
+            dy = qy - py
+            d = math.hypot(dx, dy)
+            if d > 1e-3:
+                dists.append((d, dx, dy))
+        if not dists:
+            continue
+        dists.sort(key=lambda t: t[0])
+        for _, dx, dy in dists[:2]:
+            ang = math.atan2(dy, dx)
+            while ang <= -quarter_pi:
+                ang += half_pi
+            while ang > quarter_pi:
+                ang -= half_pi
+            angles.append(ang)
+
+    if len(angles) < 4:
+        return 0.0
+    med = statistics.median(angles)
+    mad = statistics.median([abs(a - med) for a in angles])
+    if abs(med) > math.radians(20.0) or mad > math.radians(10.0):
+        return 0.0
+    return med
+
+
+def _apply_deskew_around_center(
+    items: list[dict[str, Any]], theta: float, cx0: float, cy0: float
+) -> None:
+    cos_a = math.cos(theta)
+    sin_a = math.sin(theta)
+    for it in items:
+        ox = float(it["cx"]) - cx0
+        oy = float(it["cy"]) - cy0
+        it["rx"] = cx0 + (ox * cos_a + oy * sin_a)
+        it["ry"] = cy0 + (-ox * sin_a + oy * cos_a)
+
+
+def _estimate_robust_pitch(gaps: list[float], default_pitch: float) -> float:
+    pos = sorted(g for g in gaps if g > 1.0)
+    if not pos:
+        return max(float(default_pitch), 1.0)
+    if len(pos) == 1:
+        return max(pos[0], float(default_pitch) * 0.5, 1.0)
+    q20 = pos[int(0.20 * (len(pos) - 1))]
+    core = [g for g in pos if 0.55 * q20 <= g <= 1.65 * q20]
+    return float(statistics.median(core)) if core else float(q20)
+
+
+def _cluster_rows_2d(items: list[dict[str, Any]], panel_h: float) -> list[list[dict[str, Any]]]:
+    if not items:
+        return []
+    ordered = sorted(items, key=lambda it: it["ry"])
+    row_tol = max(4.0, float(panel_h) * 0.50)
+
+    rows: list[list[dict[str, Any]]] = [[ordered[0]]]
+    row_sum_y = ordered[0]["ry"]
+    for it in ordered[1:]:
+        mean_y = row_sum_y / len(rows[-1])
+        if abs(it["ry"] - mean_y) <= row_tol:
+            rows[-1].append(it)
+            row_sum_y += it["ry"]
+        else:
+            rows.append([it])
+            row_sum_y = it["ry"]
+
+    for r in rows:
+        r.sort(key=lambda it: it["rx"])
+    rows.sort(key=lambda r: sum(it["ry"] for it in r) / len(r))
+    return rows
+
+
+def _estimate_grid_pitches(
+    rows: list[list[dict[str, Any]]], med_w: float, med_h: float
+) -> tuple[float, float]:
+    h_gaps: list[float] = []
+    for r in rows:
+        for i in range(1, len(r)):
+            h_gaps.append(r[i]["rx"] - r[i - 1]["rx"])
+    row_cys = [sum(it["ry"] for it in r) / len(r) for r in rows]
+    v_gaps = [row_cys[i] - row_cys[i - 1] for i in range(1, len(row_cys))]
+
+    pitch_x = _estimate_robust_pitch(h_gaps, default_pitch=med_w * 1.15)
+    pitch_y = _estimate_robust_pitch(v_gaps, default_pitch=med_h * 1.25)
+    return pitch_x, pitch_y
+
+
+def _split_row_into_segments(
+    row: list[dict[str, Any]], pitch_x: float, gap_factor: float = 2.6
+) -> list[list[dict[str, Any]]]:
+    if len(row) <= 1:
+        return [row] if row else []
+    thresh = max(1.0, float(pitch_x) * gap_factor)
+    segs: list[list[dict[str, Any]]] = [[row[0]]]
+    for it in row[1:]:
+        if it["rx"] - segs[-1][-1]["rx"] > thresh:
+            segs.append([it])
+        else:
+            segs[-1].append(it)
+    return segs
+
+
+def _assign_row_slots(row: list[dict[str, Any]], pitch_x: float) -> tuple[list[int], int]:
+    if not row:
+        return [], 0
+    slots = [0]
+    px = max(float(pitch_x), 1.0)
+    for i in range(1, len(row)):
+        gap = row[i]["rx"] - row[i - 1]["rx"]
+        step = max(1, int(round(gap / px)))
+        slots.append(slots[-1] + step)
+    return slots, slots[-1] + 1
+
+
+def _pick_overlapping_segment(
+    row: list[dict[str, Any]],
+    ref_min_rx: float,
+    ref_max_rx: float,
+    pitch_x: float,
+    allow_closest_fallback: bool = False,
+) -> list[dict[str, Any]] | None:
+    segs = _split_row_into_segments(row, pitch_x)
+    if not segs:
+        return None
+    pad = max(pitch_x, 1.0)
+    best_seg: list[dict[str, Any]] | None = None
+    best_overlap = -1.0
+
+    for seg in segs:
+        s_min = seg[0]["rx"]
+        s_max = seg[-1]["rx"]
+        ov = min(s_max + pad * 0.5, ref_max_rx + pad * 0.5) - max(s_min - pad * 0.5, ref_min_rx - pad * 0.5)
+        if ov > 0.0 and ov > best_overlap:
+            best_overlap = ov
+            best_seg = seg
+
+    if best_seg is not None:
+        return best_seg
+    if not allow_closest_fallback:
+        return None
+
+    ref_mid = 0.5 * (ref_min_rx + ref_max_rx)
+    return min(segs, key=lambda seg: abs(0.5 * (seg[0]["rx"] + seg[-1]["rx"]) - ref_mid))
+
+
+def _row_mean_ry(row: list[dict[str, Any]]) -> float:
+    return sum(it["ry"] for it in row) / len(row)
+
+
+def _find_best_horizontal_slot(
+    target_m_slot: int,
+    t_seg_panels: list[dict[str, Any]],
+    t_seg_slots: list[int],
+    m_seg_total_slots: int,
+    left_edge_visible: bool,
+    right_edge_visible: bool,
+    v_seg: list[dict[str, Any]],
+    v_slots: list[int],
+    v_total_slots: int,
+    vid_pitch_x: float,
+    frame_w: float,
+) -> tuple[int, str]:
+    m_from_left = target_m_slot + 1
+    m_from_right = m_seg_total_slots - target_m_slot
+
+    if right_edge_visible and not left_edge_visible:
+        return v_total_slots - m_from_right, "right"
+
+    if left_edge_visible and not right_edge_visible:
+        return m_from_left - 1, "left"
+
+    if left_edge_visible and right_edge_visible:
+        if v_total_slots == m_seg_total_slots:
+            return m_from_left - 1, "both_exact"
+        # 両端が見えている判定だがスロット数が一致しない場合、フレーム端に張り付いていない側を基準にする
+        left_margin = float(v_seg[0]["x1"])
+        right_margin = float(frame_w) - float(v_seg[-1]["x2"])
+        edge_eps = max(8.0, 0.35 * vid_pitch_x)
+        if left_margin < edge_eps <= right_margin:
+            return v_total_slots - m_from_right, "right_margin"
+        if right_margin < edge_eps <= left_margin:
+            return m_from_left - 1, "left_margin"
+
+    # 両端とも画角外（長大アレイの中央部）またはカウント不一致時の最適スロットシフト照合
+    vis_pairs = [
+        (ms, float(p["rx"]))
+        for p, ms in zip(t_seg_panels, t_seg_slots)
+        if p.get("in_view", False)
+    ]
+    if not vis_pairs:
+        vis_pairs = [(ms, float(p["rx"])) for p, ms in zip(t_seg_panels, t_seg_slots)]
+
+    v_rx_by_slot = {vs: float(d["rx"]) for vs, d in zip(v_slots, v_seg)}
+    min_ms = min(ms for ms, _ in vis_pairs)
+    max_ms = max(ms for ms, _ in vis_pairs)
+
+    best_score: tuple[int, float] | None = None
+    best_shift = 0
+    for s in range(-max_ms, v_total_slots - min_ms):
+        dists: list[float] = []
+        for ms, m_rx in vis_pairs:
+            v_rx = v_rx_by_slot.get(ms + s)
+            if v_rx is not None:
+                dists.append(abs(v_rx - m_rx))
+        if not dists:
+            continue
+        score = (-len(dists), sum(dists) / len(dists))
+        if best_score is None or score < best_score:
+            best_score = score
+            best_shift = s
+
+    return target_m_slot + best_shift, "shift_align"
+
+
+def match_panel_on_video_frame(
+    target_panel_id: str,
+    panel_items: dict[str, Any],
+    frame_idx: int,
+    analysis_data: dict[str, Any] | None,
+    frame_w: float,
+    frame_h: float,
+    drone_x: float,
+    drone_y: float,
+    drone_width: float,
+    drone_height: float,
+) -> dict[str, Any] | None:
+    """
+    事前作成済みの配置図(panel_items)から対象パネルのブロック内位置
+    (上から/下から何行目、右から/左から何個目) と可視エッジを求め、
+    映像フレーム内の検出パネル群とグリッド順照合してハイライト矩形を返す。
+    """
+    if analysis_data is None or target_panel_id not in panel_items:
+        return None
+    frames = analysis_data.get("frames", [])
+    if frame_idx < 0 or frame_idx >= len(frames):
+        return None
+    raw_snaps = frames[frame_idx]
+    if not raw_snaps:
+        return None
+
+    fw = max(float(frame_w), 1.0)
+    fh = max(float(frame_h), 1.0)
+
+    # 1. 映像フレーム内の検出ボックスを整理・傾き補正・行クラスタリング
+    vid_dets: list[dict[str, Any]] = []
+    for snap in raw_snaps:
+        x1 = float(snap["x1"])
+        y1 = float(snap["y1"])
+        x2 = float(snap["x2"])
+        y2 = float(snap["y2"])
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw <= 1.0 or bh <= 1.0:
+            continue
+        vid_dets.append({
+            "track_id": int(snap["track_id"]),
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "w": bw,
+            "h": bh,
+            "cx": (x1 + x2) * 0.5,
+            "cy": (y1 + y2) * 0.5,
+        })
+    if not vid_dets:
+        return None
+
+    # 2. 配置図上の全パネルを映像座標系へ投影し、対象パネルが画角近傍にあるか確認
+    all_map_panels: list[dict[str, Any]] = []
+    target_map_panel: dict[str, Any] | None = None
+    for pid, item in panel_items.items():
+        wx = float(getattr(item, "center_x"))
+        wy = float(getattr(item, "center_y"))
+        ww = float(getattr(item, "panel_width"))
+        wh = float(getattr(item, "panel_height"))
+        x1, y1, x2, y2 = project_map_box_to_video(
+            wx, wy, ww, wh, fw, fh, drone_x, drone_y, drone_width, drone_height
+        )
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        mp = {
+            "panel_id": pid,
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "w": max(1.0, x2 - x1),
+            "h": max(1.0, y2 - y1),
+            "cx": cx,
+            "cy": cy,
+            "in_view": _is_panel_in_view(x1, y1, x2, y2, fw, fh, min_vis_ratio=0.40),
+        }
+        all_map_panels.append(mp)
+        if pid == target_panel_id:
+            target_map_panel = mp
+
+    if target_map_panel is None:
+        return None
+    if (
+        target_map_panel["cx"] < -0.25 * fw
+        or target_map_panel["cx"] > 1.25 * fw
+        or target_map_panel["cy"] < -0.25 * fh
+        or target_map_panel["cy"] > 1.25 * fh
+    ):
+        return None
+
+    # 端判定のため画角周辺（±0.8倍）までの配置図パネルを抽出
+    local_map_panels = [
+        p
+        for p in all_map_panels
+        if -0.8 * fw <= p["cx"] <= 1.8 * fw and -0.8 * fh <= p["cy"] <= 1.8 * fh
+    ]
+    if target_map_panel not in local_map_panels:
+        local_map_panels.append(target_map_panel)
+
+    cx0, cy0 = fw * 0.5, fh * 0.5
+    map_theta = _estimate_deskew_angle_rad([(p["cx"], p["cy"]) for p in local_map_panels])
+    _apply_deskew_around_center(local_map_panels, map_theta, cx0, cy0)
+
+    map_med_w = float(statistics.median(p["w"] for p in local_map_panels))
+    map_med_h = float(statistics.median(p["h"] for p in local_map_panels))
+    local_map_rows = _cluster_rows_2d(local_map_panels, map_med_h)
+    map_pitch_x, map_pitch_y = _estimate_grid_pitches(local_map_rows, map_med_w, map_med_h)
+
+    # 対象パネルが属する配置図の行・連続セグメント・上下ブロック範囲を特定
+    t_row_idx = -1
+    t_seg: list[dict[str, Any]] | None = None
+    t_idx_in_seg = -1
+    for r_idx, row in enumerate(local_map_rows):
+        if any(p["panel_id"] == target_panel_id for p in row):
+            t_row_idx = r_idx
+            for seg in _split_row_into_segments(row, map_pitch_x):
+                for idx_s, p in enumerate(seg):
+                    if p["panel_id"] == target_panel_id:
+                        t_seg = seg
+                        t_idx_in_seg = idx_s
+                        break
+                if t_seg is not None:
+                    break
+            break
+
+    if t_row_idx < 0 or t_seg is None or t_idx_in_seg < 0:
+        return None
+
+    # 同一ブロック内の行を上下へ展開（横方向に重なり、行間が通路未満のもの）
+    block_row_segs: dict[int, list[dict[str, Any]]] = {t_row_idx: t_seg}
+    row_gap_thresh = max(1.0, map_pitch_y * 2.6)
+
+    r_start = t_row_idx
+    ref_min_rx, ref_max_rx = t_seg[0]["rx"], t_seg[-1]["rx"]
+    ref_ry = _row_mean_ry(t_seg)
+    while r_start > 0:
+        cand_row = local_map_rows[r_start - 1]
+        cand_seg = _pick_overlapping_segment(cand_row, ref_min_rx, ref_max_rx, map_pitch_x)
+        if cand_seg is None:
+            break
+        cand_ry = _row_mean_ry(cand_seg)
+        if abs(ref_ry - cand_ry) > row_gap_thresh:
+            break
+        r_start -= 1
+        block_row_segs[r_start] = cand_seg
+        ref_min_rx, ref_max_rx, ref_ry = cand_seg[0]["rx"], cand_seg[-1]["rx"], cand_ry
+
+    r_end = t_row_idx
+    ref_min_rx, ref_max_rx = t_seg[0]["rx"], t_seg[-1]["rx"]
+    ref_ry = _row_mean_ry(t_seg)
+    while r_end + 1 < len(local_map_rows):
+        cand_row = local_map_rows[r_end + 1]
+        cand_seg = _pick_overlapping_segment(cand_row, ref_min_rx, ref_max_rx, map_pitch_x)
+        if cand_seg is None:
+            break
+        cand_ry = _row_mean_ry(cand_seg)
+        if abs(cand_ry - ref_ry) > row_gap_thresh:
+            break
+        r_end += 1
+        block_row_segs[r_end] = cand_seg
+        ref_min_rx, ref_max_rx, ref_ry = cand_seg[0]["rx"], cand_seg[-1]["rx"], cand_ry
+
+    map_block_len = r_end - r_start + 1
+    map_row_from_top = t_row_idx - r_start + 1
+    map_row_from_bottom = r_end - t_row_idx + 1
+    top_edge_visible = any(p["in_view"] for p in block_row_segs[r_start])
+    bottom_edge_visible = any(p["in_view"] for p in block_row_segs[r_end])
+
+    t_seg_slots, m_seg_total_slots = _assign_row_slots(t_seg, map_pitch_x)
+    target_m_slot = t_seg_slots[t_idx_in_seg]
+    map_col_from_left = target_m_slot + 1
+    map_col_from_right = m_seg_total_slots - target_m_slot
+    left_edge_visible = bool(t_seg[0]["in_view"])
+    right_edge_visible = bool(t_seg[-1]["in_view"])
+
+    # 3. 映像検出枠を傾き補正・行クラスタリング
+    vid_theta = _estimate_deskew_angle_rad([(d["cx"], d["cy"]) for d in vid_dets])
+    _apply_deskew_around_center(vid_dets, vid_theta, cx0, cy0)
+
+    vid_med_w = float(statistics.median(d["w"] for d in vid_dets))
+    vid_med_h = float(statistics.median(d["h"] for d in vid_dets))
+    raw_vid_rows = _cluster_rows_2d(vid_dets, vid_med_h)
+    vid_pitch_x, vid_pitch_y = _estimate_grid_pitches(raw_vid_rows, vid_med_w, vid_med_h)
+
+    # 映像内に通路を隔てた複数ブロックが同時に映る場合は、対象セグメント付近のブロック側を採用
+    t_seg_min_rx = t_seg[0]["rx"]
+    t_seg_max_rx = t_seg[-1]["rx"]
+    vid_rows: list[list[dict[str, Any]]] = []
+    for vr in raw_vid_rows:
+        segs = _split_row_into_segments(vr, vid_pitch_x)
+        if len(segs) == 1:
+            vid_rows.append(segs[0])
+        else:
+            chosen = _pick_overlapping_segment(
+                vr, t_seg_min_rx, t_seg_max_rx, vid_pitch_x, allow_closest_fallback=True
+            )
+            if chosen:
+                vid_rows.append(chosen)
+    if not vid_rows:
+        return None
+
+    # 4. 配置図ブロック行 -> 映像行の対応付け
+    v_row_idx = -1
+    row_anchor = "shift_align"
+    if top_edge_visible and bottom_edge_visible and len(vid_rows) == map_block_len:
+        v_row_idx = map_row_from_top - 1
+        row_anchor = "both_exact"
+    elif top_edge_visible and not bottom_edge_visible and 0 <= map_row_from_top - 1 < len(vid_rows):
+        v_row_idx = map_row_from_top - 1
+        row_anchor = "top"
+    elif bottom_edge_visible and not top_edge_visible and 0 <= len(vid_rows) - map_row_from_bottom < len(vid_rows):
+        v_row_idx = len(vid_rows) - map_row_from_bottom
+        row_anchor = "bottom"
+    elif top_edge_visible and bottom_edge_visible:
+        top_margin = min(d["y1"] for d in vid_rows[0])
+        bot_margin = fh - max(d["y2"] for d in vid_rows[-1])
+        edge_y_eps = max(8.0, 0.35 * vid_pitch_y)
+        if top_margin < edge_y_eps <= bot_margin and 0 <= len(vid_rows) - map_row_from_bottom < len(vid_rows):
+            v_row_idx = len(vid_rows) - map_row_from_bottom
+            row_anchor = "bottom_margin"
+        elif bot_margin < edge_y_eps <= top_margin and 0 <= map_row_from_top - 1 < len(vid_rows):
+            v_row_idx = map_row_from_top - 1
+            row_anchor = "top_margin"
+
+    if v_row_idx < 0:
+        vis_block_indices = [
+            r for r in range(r_start, r_end + 1) if any(p["in_view"] for p in block_row_segs[r])
+        ]
+        if not vis_block_indices:
+            vis_block_indices = list(range(r_start, r_end + 1))
+
+        best_r_score: tuple[int, float] | None = None
+        for cand_v in range(len(vid_rows)):
+            dy_list: list[float] = []
+            len_diffs: list[float] = []
+            for mr in vis_block_indices:
+                vr_i = cand_v + (mr - t_row_idx)
+                if 0 <= vr_i < len(vid_rows):
+                    m_seg = block_row_segs[mr]
+                    m_vis_cnt = sum(1 for p in m_seg if p["in_view"]) or len(m_seg)
+                    dy_list.append(abs(_row_mean_ry(vid_rows[vr_i]) - _row_mean_ry(m_seg)))
+                    len_diffs.append(abs(len(vid_rows[vr_i]) - m_vis_cnt))
+            if not dy_list:
+                continue
+            r_score = (-len(dy_list), (sum(dy_list) / len(dy_list)) + 0.12 * vid_pitch_y * (sum(len_diffs) / len(len_diffs)))
+            if best_r_score is None or r_score < best_r_score:
+                best_r_score = r_score
+                v_row_idx = cand_v
+        row_anchor = "shift_align"
+
+    if v_row_idx < 0 or v_row_idx >= len(vid_rows):
+        return None
+
+    # 5. 対象行内のスロット番号から右から/左から何個目かを照合
+    v_seg = vid_rows[v_row_idx]
+    v_slots, v_total_slots = _assign_row_slots(v_seg, vid_pitch_x)
+    slot_to_det = {s: d for s, d in zip(v_slots, v_seg)}
+
+    target_v_slot, col_anchor = _find_best_horizontal_slot(
+        target_m_slot=target_m_slot,
+        t_seg_panels=t_seg,
+        t_seg_slots=t_seg_slots,
+        m_seg_total_slots=m_seg_total_slots,
+        left_edge_visible=left_edge_visible,
+        right_edge_visible=right_edge_visible,
+        v_seg=v_seg,
+        v_slots=v_slots,
+        v_total_slots=v_total_slots,
+        vid_pitch_x=vid_pitch_x,
+        frame_w=fw,
+    )
+
+    if target_v_slot < 0 or target_v_slot >= v_total_slots:
+        return None
+
+    vid_row_from_top = v_row_idx + 1
+    vid_row_from_bottom = len(vid_rows) - v_row_idx
+    vid_col_from_left = target_v_slot + 1
+    vid_col_from_right = v_total_slots - target_v_slot
+
+    row_tag = f"下{vid_row_from_bottom}" if row_anchor.startswith("bottom") else f"上{vid_row_from_top}"
+    col_tag = f"左{vid_col_from_left}" if col_anchor.startswith("left") else f"右{vid_col_from_right}"
+    badge = f"{row_tag}/{col_tag}"
+
+    common_info = {
+        "badge": badge,
+        "map_row_from_top": map_row_from_top,
+        "map_row_from_bottom": map_row_from_bottom,
+        "map_col_from_left": map_col_from_left,
+        "map_col_from_right": map_col_from_right,
+        "vid_row_from_top": vid_row_from_top,
+        "vid_row_from_bottom": vid_row_from_bottom,
+        "vid_col_from_left": vid_col_from_left,
+        "vid_col_from_right": vid_col_from_right,
+        "top_edge_visible": top_edge_visible,
+        "bottom_edge_visible": bottom_edge_visible,
+        "left_edge_visible": left_edge_visible,
+        "right_edge_visible": right_edge_visible,
+        "row_anchor": row_anchor,
+        "col_anchor": col_anchor,
+    }
+
+    matched_det = slot_to_det.get(target_v_slot)
+    if matched_det is not None:
+        return {
+            **common_info,
+            "source": "grid_match",
+            "track_id": int(matched_det["track_id"]),
+            "x1": float(matched_det["x1"]),
+            "y1": float(matched_det["y1"]),
+            "x2": float(matched_det["x2"]),
+            "y2": float(matched_det["y2"]),
+        }
+
+    # 行の途中が1枚欠損（YOLO未検出）している場合は前後の検出枠から補間
+    s_left = max((s for s in v_slots if s < target_v_slot), default=None)
+    s_right = min((s for s in v_slots if s > target_v_slot), default=None)
+    if s_left is None or s_right is None:
+        return None
+    d_left = slot_to_det[s_left]
+    d_right = slot_to_det[s_right]
+    ratio = (target_v_slot - s_left) / float(s_right - s_left)
+    cx = (1.0 - ratio) * d_left["cx"] + ratio * d_right["cx"]
+    cy = (1.0 - ratio) * d_left["cy"] + ratio * d_right["cy"]
+    w = (1.0 - ratio) * d_left["w"] + ratio * d_right["w"]
+    h = (1.0 - ratio) * d_left["h"] + ratio * d_right["h"]
+
+    return {
+        **common_info,
+        "source": "grid_interp",
+        "track_id": None,
+        "x1": cx - w * 0.5,
+        "y1": cy - h * 0.5,
+        "x2": cx + w * 0.5,
+        "y2": cy + h * 0.5,
+    }

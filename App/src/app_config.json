@@ -12,8 +12,8 @@
   },
   "paths": {
     "det_model": "C:/Lab/pv-anomaly-detection/App/data/model/vertical/det_v2.pt",
-    "cls_model": "C:/Lab/pv-anomaly-detection/finetuning/models/vertical/classify/v5_300epoch.pt",
-    "cls_model_type": "image_only",
+    "cls_model": "C:/Lab/pv-anomaly-detection/finetuning/models/vertical/classify/v6_x8_r6_300_100.pt",
+    "cls_model_type": "two_stage",
     "tracker": "bytetrack.yaml"
   },
   "inference": {
